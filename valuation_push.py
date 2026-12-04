@@ -738,14 +738,19 @@ def _fetch_coingecko_crypto() -> list[dict[str, Any]]:
 
 def fetch_cn10y_bond_yield(demo_mode: bool = False) -> dict[str, Any] | None:
     """
-    实时拉取中国 10 年期国债收益率(%)，用于红利股债利差基准（绝不写死利率）：
-    - 主源：东方财富数据中心 RPTA_WEB_TREASURYYIELD (字段 EMM00166466)
-    - 备源：CNBC 实时国债行情 CN10Y
+    实时拉取中国 10 年期国债收益率(%)及近 5 年日频历史序列，用于计算红利股债收益差及5年分位：
+    - 主源：东方财富数据中心 RPTA_WEB_TREASURYYIELD (字段 EMM00166466，单次拉取近5年约1500条日频记录)
+    - 备源：CNBC 实时国债行情 CN10Y（仅最新值）
     """
     if demo_mode:
-        return {"yield": 1.85, "date": dt.date.today().strftime("%Y-%m-%d"), "source": "中债10Y"}
+        today = dt.date.today()
+        dates = pd.date_range(end=today, periods=60, freq="ME")
+        # 模拟近5年国债收益率从 3.1% 逐步下行至 1.56%
+        vals = np.linspace(3.10, 1.56, len(dates))
+        ser = pd.Series(vals, index=dates)
+        return {"yield": 1.56, "date": today.strftime("%Y-%m-%d"), "source": "中债10Y", "series": ser}
 
-    # 1. 东方财富数据中心公开 JSON（免费免Key）
+    # 1. 东方财富数据中心公开 JSON（免费免Key，单次拉取近5年日频序列）
     try:
         resp = requests.get(
             "https://datacenter.eastmoney.com/api/data/get",
@@ -755,21 +760,31 @@ def fetch_cn10y_bond_yield(demo_mode: bool = False) -> dict[str, Any] | None:
                 "st": "SOLAR_DATE",
                 "sr": "-1",
                 "p": "1",
-                "ps": "10",
+                "ps": "1600",
                 "token": "894050c76af8597a853f5b408b759f5d",
             },
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            timeout=(2.5, 4.5),
+            timeout=(3.0, 6.0),
         )
         if resp.status_code == 200:
             rows = (resp.json().get("result") or {}).get("data") or []
+            d_list: list[str] = []
+            v_list: list[float] = []
             for row in rows:
                 val = _to_float(row.get("EMM00166466"))
                 d_str = _parse_date_str(row.get("SOLAR_DATE"))
-                if val is not None and 0.2 < val < 10.0:
-                    d_final = d_str or dt.date.today().strftime("%Y-%m-%d")
-                    print(f"[中债10Y] 东财实时获取成功: {val:.2f}% (日期={d_final})")
-                    return {"yield": round(val, 2), "date": d_final, "source": "中债10Y"}
+                if d_str and val is not None and 0.2 < val < 10.0:
+                    d_list.append(d_str)
+                    v_list.append(val)
+            if v_list:
+                df_b = pd.DataFrame({"date": pd.to_datetime(d_list), "val": v_list}).drop_duplicates(subset=["date"]).sort_values("date")
+                cutoff = df_b["date"].max() - pd.Timedelta(days=365 * 5 + 30)
+                df_5y = df_b[df_b["date"] >= cutoff]
+                ser = df_5y.set_index("date")["val"]
+                latest_val = float(ser.iloc[-1])
+                latest_dt = pd.Timestamp(ser.index[-1]).strftime("%Y-%m-%d")
+                print(f"[中债10Y] 东财实时获取成功: {latest_val:.2f}% (日期={latest_dt}, 5年历史{len(ser)}日)")
+                return {"yield": round(latest_val, 2), "date": latest_dt, "source": "中债10Y", "series": ser}
     except Exception as exc:
         print(f"[提示] 东财10Y国债接口请求失败: {exc}")
 
@@ -1038,10 +1053,10 @@ def _extract_pe_series_from_wind(payload: Any) -> tuple[pd.Series | None, int, i
     return df.set_index("date")["val"], len(df), span_days, sample
 
 
-def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float | None, float | None, str | None, str]:
+def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float | None, float | None, float | None, str | None, str]:
     """
-    从 Wind 显式表格列中读取 (近5年PE-TTM分位, PE-TTM, 股息率, 日期, 命中的分位列名)。
-    严格要求分位字段列名必须显式包含“5年/五年”且不含“10年/3年/全历史”，优先匹配带 TTM/滚动 的列，绝不被历史/10年列覆盖。
+    从 Wind 显式表格列中读取 (近5年PE-TTM分位, PE-TTM, 股息率, 近5年股息率分位, 日期, 命中的PE分位列名)。
+    严格要求分位字段列名必须显式包含“5年/五年”且不含“10年/3年/1年”，绝不被历史/10年列覆盖。
     """
     rows = _extract_table_rows(payload)
     pe_pct: float | None = None
@@ -1049,37 +1064,221 @@ def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float 
     pe_pct_col = ""
     pe_val: float | None = None
     dy_val: float | None = None
+    dy_pct: float | None = None
     dt_val: str | None = None
 
     for r in rows:
         for k, v in r.items():
             ks = str(k)
             kl = ks.lower()
-            is_5y_pct = (
-                "分位" in ks
-                and ("5年" in ks or "五年" in ks or "5y" in kl)
-                and not any(ex in ks for ex in ("10年", "十年", "3年", "三年", "1年", "一年", "PB", "pb", "市净率", "股息"))
-            )
-            if is_5y_pct:
+            has_5y = ("5年" in ks or "五年" in ks or "5y" in kl)
+            has_other_win = any(ex in ks for ex in ("10年", "十年", "3年", "三年", "1年", "一年"))
+
+            if "分位" in ks and has_5y and not has_other_win:
                 num = _to_float(v)
                 if num is not None and num > 0.1:
                     val_pct = round(num * 100.0, 1) if num <= 1.0 else (round(num, 1) if num <= 100.0 else None)
-                    is_ttm_col = ("ttm" in kl or "滚动" in ks)
-                    if val_pct is not None and (pe_pct is None or (is_ttm_col and not pe_pct_is_ttm)):
-                        pe_pct = val_pct
-                        pe_pct_is_ttm = is_ttm_col
-                        pe_pct_col = ks
+                    if val_pct is None:
+                        continue
+                    if any(w in kl for w in ("股息", "dyr", "dividend")):
+                        if dy_pct is None:
+                            dy_pct = val_pct
+                    elif not any(ex in kl for ex in ("pb", "市净率")):
+                        is_ttm_col = ("ttm" in kl or "滚动" in ks)
+                        if pe_pct is None or (is_ttm_col and not pe_pct_is_ttm):
+                            pe_pct = val_pct
+                            pe_pct_is_ttm = is_ttm_col
+                            pe_pct_col = ks
             elif pe_val is None and any(w in kl for w in ("pe_ttm", "pe-ttm", "市盈率", "pe")) and not any(ex in kl for ex in ("分位", "预测", "pb", "股息", "代码", "简称")):
                 num = _to_float(v)
                 if num is not None and 0.5 < num < 500:
                     pe_val = num
-            elif dy_val is None and ("股息率" in ks or "dyr" in kl):
+            elif dy_val is None and ("股息率" in ks or "dyr" in kl) and "分位" not in ks:
                 num = _to_float(v)
                 if num is not None and 0.0 < num < 30:
                     dy_val = round(num * 100.0, 2) if num < 0.25 else round(num, 2)
             elif dt_val is None and ("日期" in ks or "交易日" in ks or kl == "date"):
                 dt_val = _parse_date_str(v)
-    return pe_pct, pe_val, dy_val, dt_val, pe_pct_col
+    return pe_pct, pe_val, dy_val, dy_pct, dt_val, pe_pct_col
+
+
+def _extract_dy_series_from_wind(
+    payload: Any,
+    min_points: int = MIN_5Y_SERIES_POINTS,
+    min_span_days: int = MIN_5Y_SPAN_DAYS,
+) -> pd.Series | None:
+    """从 Wind 股息率历史序列中提取 (日期 -> 股息率%)。"""
+    rows = _extract_table_rows(payload)
+    dates: list[str] = []
+    vals: list[float] = []
+    for r in rows:
+        d = _parse_date_str(_find_field(r, ("日期", "交易日", "trade_date", "date", "时间")))
+        v = _to_float(_find_field(r, ("股息率", "dyr", "dividend", "数值", "value"), exclude=("分位", "PE", "PB", "代码", "简称")))
+        if d and v is not None and 0.0 < v < 30.0:
+            v_pct = v * 100.0 if v < 0.25 else v
+            dates.append(d)
+            vals.append(v_pct)
+    if not vals:
+        return None
+    df = pd.DataFrame({"date": pd.to_datetime(dates), "val": vals}).dropna().drop_duplicates(subset=["date"]).sort_values("date")
+    if len(df) < min_points:
+        return None
+    if min_span_days > 0 and int((df["date"].iloc[-1] - df["date"].iloc[0]).days) < min_span_days:
+        return None
+    return df.set_index("date")["val"]
+
+
+def fetch_dividend_5y_series_wind(name: str, wind_code: str) -> pd.Series | None:
+    """
+    多次分段调用 Wind 获取近 5 年高密度股息率序列（用于精准计算股息率分位 + 红利股债收益差分位）：
+    - 优先分 3 段（每段约 20 个月，每段约 80 个周频点，永不触发 100 行截断）拼接 ~240 个周频点；
+    - 若周频点数不足或跨度不足 1200 天，自动降级拉取近 5 年每月末股息率（约 60 点）。
+    """
+    today = dt.date.today()
+    start_5y = today - dt.timedelta(days=365 * 5 + 15)
+    total_days = (today - start_5y).days
+    seg = total_days // 3
+
+    chunks: list[pd.Series] = []
+    for i in range(3):
+        c_start = start_5y + dt.timedelta(days=i * seg)
+        c_end = today if i == 2 else (start_5y + dt.timedelta(days=(i + 1) * seg))
+        q_w = f"查询{name}({wind_code})从{c_start.strftime('%Y-%m-%d')}至{c_end.strftime('%Y-%m-%d')}每周末的股息率"
+        p_w, err_w = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_w}, timeout_sec=45)
+        if not err_w and p_w is not None:
+            s_w = _extract_dy_series_from_wind(p_w, min_points=10, min_span_days=0)
+            if s_w is not None:
+                chunks.append(s_w)
+
+    if chunks:
+        merged = pd.concat(chunks).sort_index()
+        merged = merged[~merged.index.duplicated(keep="last")]
+        span = int((merged.index[-1] - merged.index[0]).days)
+        if len(merged) >= 60 and span >= MIN_5Y_SPAN_DAYS:
+            print(f"[Wind股息序列] {name}({wind_code}) 分段周频拼接成功: {len(merged)}点, 跨度{span}天")
+            return merged
+
+    # 降级：近 5 年每月末股息率（约60点，永不截断）
+    q_m = f"查询{name}({wind_code})从{start_5y.strftime('%Y-%m-%d')}至{today.strftime('%Y-%m-%d')}每月末的股息率"
+    m_payload, m_err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_m}, timeout_sec=45)
+    if not m_err and m_payload is not None:
+        s_m = _extract_dy_series_from_wind(m_payload, min_points=MIN_5Y_SERIES_POINTS, min_span_days=MIN_5Y_SPAN_DAYS)
+        if s_m is not None:
+            print(f"[Wind股息序列] {name}({wind_code}) 月频拉取成功: {len(s_m)}点")
+            return s_m
+    return None
+
+
+def compute_spread_5y_percentile(
+    dy_series: pd.Series,
+    bond_series: pd.Series,
+    current_spread: float,
+) -> tuple[float | None, int]:
+    """
+    将红利指数近 5 年股息率序列与中债 10Y 国债收益率历史序列按最近交易日精准对齐，
+    计算红利股债收益差 (股息率 - 10Y国债) 的近 5 年历史分位（分位越高代表相对债券性价比越高）。
+    """
+    if dy_series is None or bond_series is None or dy_series.empty or bond_series.empty:
+        return None, 0
+    df_dy = dy_series.rename("dy").reset_index()
+    df_dy.columns = ["date", "dy"]
+    df_b = bond_series.rename("bond").reset_index()
+    df_b.columns = ["date", "bond"]
+    df_dy = df_dy.sort_values("date")
+    df_b = df_b.sort_values("date")
+
+    aligned = pd.merge_asof(df_dy, df_b, on="date", direction="backward", tolerance=pd.Timedelta(days=15)).dropna()
+    if len(aligned) < MIN_5Y_SERIES_POINTS:
+        return None, len(aligned)
+    span_days = int((aligned["date"].iloc[-1] - aligned["date"].iloc[0]).days)
+    if span_days < MIN_5Y_SPAN_DAYS:
+        return None, len(aligned)
+
+    spread_series = aligned["dy"] - aligned["bond"]
+    pct = round(float((spread_series <= current_spread).mean() * 100.0), 1)
+    return pct, len(aligned)
+
+
+def enrich_dividend_percentiles_wind(
+    ok_records: list[dict[str, Any]],
+    item_by_code: dict[str, dict[str, str]],
+    cn10y_info: dict[str, Any] | None = None,
+) -> None:
+    """
+    通过 Wind 补齐各指数的「近5年股息率分位」：
+    1) 先用 1 次批量查询拉取所有缺失股息分位指数的 Wind 官方“最新股息率在过去5年分位数”
+    2) 对红利专属板块（中证红利/红利低波等），若批量未命中则用近5年每月末股息率序列本地精确补算
+    """
+    if not _is_wind_enabled():
+        return
+
+    targets = [r for r in ok_records if r.get("div_percentile") is None]
+    if not targets:
+        return
+
+    wc_map: dict[str, dict[str, Any]] = {}
+    for r in targets:
+        wc = item_by_code.get(r["code"], {}).get("wind_code") or INDEX_ALIAS_MAP.get(r["code"], {}).get("wind_code") or r["display_code"]
+        wc_map[wc.upper()] = r
+
+    # Step 1: 单次批量查询全部指数的近5年股息率分位（仅耗1次调用）
+    codes_str = "、".join(wc_map.keys())
+    q_batch = f"查询{codes_str}的最新股息率和最新股息率在过去5年分位数"
+    payload, err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_batch}, timeout_sec=45)
+    matched = 0
+    if not err and payload is not None:
+        rows = _extract_table_rows(payload)
+        for row in rows:
+            code_val = str(_find_field(row, ("windcode", "Wind代码", "代码", "证券代码", "指数代码", "code", "_key")) or "").upper()
+            name_val = str(_find_field(row, ("证券简称", "名称", "指数名称", "name")) or "")
+            target_rec = None
+            for wc, rec in wc_map.items():
+                if wc in code_val or wc.split(".")[0] in code_val or (rec["name"] and rec["name"] in name_val):
+                    target_rec = rec
+                    break
+            if not target_rec:
+                continue
+            for k, v in row.items():
+                ks = str(k)
+                kl = ks.lower()
+                if "分位" in ks and ("5年" in ks or "五年" in ks or "5y" in kl) and not any(ex in ks for ex in ("10年", "十年", "3年", "三年", "1年", "一年", "PE", "PB")):
+                    num = _to_float(v)
+                    if num is not None and num > 0.1:
+                        val_pct = round(num * 100.0, 1) if num <= 1.0 else (round(num, 1) if num <= 100.0 else None)
+                        if val_pct is not None:
+                            target_rec["div_percentile"] = val_pct
+                            matched += 1
+                            break
+                elif target_rec.get("div_yield") is None and ("股息率" in ks or "dyr" in kl) and "分位" not in ks:
+                    num = _to_float(v)
+                    if num is not None and 0.0 < num < 30.0:
+                        target_rec["div_yield"] = round(num * 100.0, 2) if num < 0.25 else round(num, 2)
+        if matched:
+            print(f"[Wind股息分位] 单次批量补齐 {matched}/{len(targets)} 只指数的近5年股息率分位。")
+
+    # Step 2: 对红利专属板块（中证红利/红利低波），拉取近5年高密度股息率序列，精确计算「股息率5年分位」与「红利股债收益差5年分位」
+    bond_series = cn10y_info.get("series") if cn10y_info else None
+    rf_rate = cn10y_info.get("yield") if cn10y_info else None
+
+    for r in ok_records:
+        if r.get("style") != "dividend":
+            continue
+        wc = item_by_code.get(r["code"], {}).get("wind_code") or INDEX_ALIAS_MAP.get(r["code"], {}).get("wind_code") or r["display_code"]
+        dy_ser = fetch_dividend_5y_series_wind(r["name"], wc)
+        if dy_ser is None:
+            continue
+        cur_dy = r.get("div_yield") if r.get("div_yield") is not None else float(dy_ser.iloc[-1])
+        if r.get("div_percentile") is None:
+            r["div_percentile"] = round(float((dy_ser <= cur_dy).mean() * 100.0), 1)
+        if rf_rate is not None and bond_series is not None:
+            cur_spread = cur_dy - rf_rate
+            sp_pct, sp_pts = compute_spread_5y_percentile(dy_ser, bond_series, cur_spread)
+            if sp_pct is not None:
+                r["spread_percentile"] = sp_pct
+                print(
+                    f"[红利股债收益差] {r['name']}({wc}): 收益差={cur_spread:+.2f}% "
+                    f"(近5年{sp_pct:.1f}%分位, 对齐{sp_pts}点)"
+                )
 
 
 def fetch_wind_index_valuation(
@@ -1113,13 +1312,14 @@ def fetch_wind_index_valuation(
     pe_pct: float | None = None
     mode_tag = "Wind5年"
 
-    # Step A：优先直取 Wind 官方“最新PE-TTM在过去5年分位数” + 股息率
-    q_pct = f"查询{wind_name}({wind_code})最新滚动市盈率PE-TTM、最新PE-TTM在过去5年分位数和股息率"
+    # Step A：优先直取 Wind 官方“最新PE-TTM在过去5年分位数” + 股息率及5年股息率分位
+    q_pct = f"查询{wind_name}({wind_code})最新滚动市盈率PE-TTM、最新PE-TTM在过去5年分位数、股息率和最新股息率在过去5年分位数"
     pct_payload, pct_err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_pct}, timeout_sec=40)
     if pct_err:
         return None, pct_err
 
-    p_pct, p_pe, p_dy, p_dt, p_col = _extract_explicit_percentile_col(pct_payload)
+    p_pct, p_pe, p_dy, p_dy_pct, p_dt, p_col = _extract_explicit_percentile_col(pct_payload)
+    div_pct: float | None = p_dy_pct
     if current_pe is None and p_pe is not None:
         current_pe = p_pe
     if not latest_date and p_dt:
@@ -1194,6 +1394,7 @@ def fetch_wind_index_valuation(
         "current_pb": current_pb,
         "pb_percentile": None,
         "div_yield": div_yield,
+        "div_percentile": div_pct,
         "roe": None,
         "composite_pct": composite_pct,
         "dca_action": dca_action,
@@ -1256,6 +1457,8 @@ def _build_demo_record(item: dict[str, str]) -> dict[str, Any]:
         "current_pb": pb,
         "pb_percentile": pb_pct,
         "div_yield": dy,
+        "div_percentile": round(min(98.0, max(5.0, 100.0 - pe_pct * 0.7)), 1) if dy is not None else None,
+        "spread_percentile": 78.5 if is_div else None,
         "roe": roe,
         "composite_pct": comp,
         "dca_action": get_dca_action(comp, pe_pct, pb_pct, dy, is_div),
@@ -1408,6 +1611,7 @@ def compute_index_valuation(
         "current_pb": current_pb,
         "pb_percentile": pb_percentile,
         "div_yield": div_yield,
+        "div_percentile": None,
         "roe": roe_pct,
         "composite_pct": composite_pct,
         "dca_action": dca_action,
@@ -1560,23 +1764,38 @@ def _build_dividend_section_html(
         t_idx, d_label, d_action = classify_dividend_yield(dy)
         short_dt = str(r["latest_date"])[5:]
 
+        dy_pct = r.get("div_percentile")
+        dy_pct_html = f'<span class="dpct">近5年{dy_pct:.0f}%分位</span>' if dy_pct is not None else ""
+        sp_bar_html = ""
         if dy is not None and dy > 0:
             dy_str = f"{dy:.2f}%"
+            bar_pct = max(4.0, min(100.0, (dy - 2.0) / 5.0 * 100.0))
             if rf_rate is not None:
                 spread = dy - rf_rate
-                spread_html = f'<span class="dsp">超10Y国债 {spread:+.2f}%</span>'
-            else:
-                spread_html = ""
-            bar_pct = max(4.0, min(100.0, (dy - 2.0) / 5.0 * 100.0))
+                sp_pct = r.get("spread_percentile")
+                if sp_pct is not None:
+                    if sp_pct >= 70.0:
+                        sp_cls, sp_txt = "t0", "性价比高"
+                    elif sp_pct >= 50.0:
+                        sp_cls, sp_txt = "t1", "性价比较高"
+                    elif sp_pct >= 30.0:
+                        sp_cls, sp_txt = "t2", "性价比适中"
+                    else:
+                        sp_cls, sp_txt = "t3", "性价比偏低"
+                    sp_badge = f'<s class="bp {sp_cls}">近5年{sp_pct:.0f}%分位 · {sp_txt}</s>'
+                else:
+                    sp_badge = ""
+                sp_bar_html = (
+                    f'<div class="dsr"><span>⚖️ 红利股债收益差(超10Y国债) <b>{spread:+.2f}%</b></span>{sp_badge}</div>'
+                )
         else:
-            dy_str, spread_html, bar_pct = "—", "", 0.0
+            dy_str, bar_pct = "—", 0.0
 
         pb_val = f'{r["current_pb"]:.2f}' if r.get("current_pb") is not None else "—"
         pb_sub = f'近5年{r["pb_percentile"]:.0f}%' if r.get("pb_percentile") is not None else ""
         roe_val = f'{r["roe"]:.1f}%' if r.get("roe") is not None else "—"
         pe_val = f'{r["current_pe"]:.1f}'
         pe_sub = f'近5年{r["pe_percentile"]:.0f}%' if r.get("pe_percentile") is not None else ""
-        # 股息支付率 = 股息率(TTM) × PE(TTM) = 近12月分红总额 / 近12月归母净利润
         payout_val = f'{dy * r["current_pe"]:.1f}%' if (dy is not None and dy > 0 and r.get("current_pe")) else "—"
         payout_sub = "分红/净利" if payout_val != "—" else ""
 
@@ -1584,8 +1803,9 @@ def _build_dividend_section_html(
             f'<div class="dc">'
             f'<div class="dh"><div><b>{r["name"]}</b><i>{r["display_code"]} · {r["source"]}{short_dt}</i></div>'
             f'<s class="bp t{t_idx}">{d_label} · {d_action}</s></div>'
-            f'<div class="dm"><span class="dv c{t_idx}">{dy_str}</span><span class="dl">近12月股息率</span>{spread_html}</div>'
+            f'<div class="dm"><span class="dv c{t_idx}">{dy_str}</span><span class="dl">近12月股息率</span>{dy_pct_html}</div>'
             f'<div class="dbt"><i class="b{t_idx}" style="width:{bar_pct:.1f}%"></i></div>'
+            f'{sp_bar_html}'
             f'<div class="dsg">'
             f'<div><i>PB(近5年)</i><b>{pb_val}</b><small>{pb_sub}</small></div>'
             f'<div><i>ROE(TTM)</i><b>{roe_val}</b></div>'
@@ -1641,9 +1861,11 @@ def build_wechat_html(
             pb_html = "<i>—</i>"
 
         if pd.notna(r["div_yield"]):
-            dy_html = f'<b>{r["div_yield"]:.1f}%</b>' + (f'<br><i>ROE {r["roe"]:.0f}%</i>' if pd.notna(r["roe"]) else "")
+            dy_sub = f'<br><i>近5年{r["div_percentile"]:.0f}%</i>' if ("div_percentile" in r and pd.notna(r["div_percentile"])) else ""
+            dy_html = f'<b>{r["div_yield"]:.1f}%</b>{dy_sub}'
         else:
             dy_html = "<i>—</i>"
+        roe_html = f'<b>{r["roe"]:.1f}%</b>' if pd.notna(r["roe"]) else "<i>—</i>"
 
         if not compact_only:
             bar_rows.append(
@@ -1656,6 +1878,7 @@ def build_wechat_html(
             f'<td class="c{t_idx}"><b>{r["current_pe"]:.1f}</b><br><i>近5年{r["pe_percentile"]:.0f}%</i></td>'
             f'<td>{pb_html}</td>'
             f'<td>{dy_html}</td>'
+            f'<td>{roe_html}</td>'
             f'<td><s class="tg t{t_idx}">{r["tier_label"]}</s><br><b class="da">{r["dca_action"]}</b></td></tr>'
         )
 
@@ -1704,7 +1927,7 @@ def build_wechat_html(
         ".dh b{font-size:12px;color:#0F172A;display:block}.dh i{font-style:normal;font-size:9px;color:#64748B}"
         ".dm{display:flex;align-items:baseline;gap:6px;margin-bottom:5px}"
         ".dv{font-size:20px;font-weight:800;line-height:1.1}.dl{font-size:9.5px;color:#64748B}"
-        ".dsp{font-size:9px;font-weight:700;color:#065F46;background:#D1FAE5;padding:1px 5px;border-radius:5px;margin-left:auto}"
+        ".dpct{font-size:9px;font-weight:700;color:#1E40AF;background:#DBEAFE;padding:1px 5px;border-radius:5px}.dsr{display:flex;justify-content:space-between;align-items:center;gap:4px;background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:4px 6px;margin-bottom:6px;font-size:9.5px;color:#334155}.dsp{font-size:9px;font-weight:700;color:#065F46;background:#D1FAE5;padding:1px 5px;border-radius:5px;margin-left:auto}"
         ".dbt{height:7px;background:linear-gradient(90deg,#FEE2E2 0,#FEE2E2 29.7%,#94A3B8 30%,#FEF3C7 30.3%,#FEF3C7 43.7%,#94A3B8 44%,#DBEAFE 44.3%,#DBEAFE 55.7%,#94A3B8 56%,#D1FAE5 56.3%,#D1FAE5 100%);border-radius:4px;overflow:hidden;border:1px solid #E2E8F0;margin-bottom:7px}"
         ".dbt i{display:block;height:100%;border-radius:4px}"
         ".dsg{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:5px 3px;text-align:center}"
@@ -1740,7 +1963,7 @@ def build_wechat_html(
     if table_rows:
         pe_table_section = (
             f'<div class="cd" style="overflow-x:auto"><div class="ct">📋 PE多维估值交叉印证与定投明细表</div>'
-            f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年分位)</th><th>PB(近5年)</th><th>股息TTM/ROE</th><th>定投建议</th></tr></thead>'
+            f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年)</th><th>PB(近5年)</th><th>股息TTM(近5年)</th><th>ROE</th><th>定投建议</th></tr></thead>'
             f'<tbody>{"".join(table_rows)}</tbody></table></div>'
         )
 
@@ -1914,6 +2137,9 @@ def main() -> None:
                 stale_records = still_stale
         elif not args.demo and (unavail_records or stale_records):
             print("[提示] 未检测到 WIND_API_KEY 或 wind-mcp-skill，跳过 Wind 精准拉取与全市场盘面看板。")
+
+        if wind_enabled and ok_records:
+            enrich_dividend_percentiles_wind(ok_records, item_by_code, cn10y_info=cn10y_info)
 
         total_elapsed = time.perf_counter() - start_ts
         print(
