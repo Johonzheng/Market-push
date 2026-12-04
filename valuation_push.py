@@ -736,6 +736,74 @@ def _fetch_coingecko_crypto() -> list[dict[str, Any]]:
         return []
 
 
+def fetch_cn10y_bond_yield(demo_mode: bool = False) -> dict[str, Any] | None:
+    """
+    实时拉取中国 10 年期国债收益率(%)，用于红利股债利差基准（绝不写死利率）：
+    - 主源：东方财富数据中心 RPTA_WEB_TREASURYYIELD (字段 EMM00166466)
+    - 备源：CNBC 实时国债行情 CN10Y
+    """
+    if demo_mode:
+        return {"yield": 1.85, "date": dt.date.today().strftime("%Y-%m-%d"), "source": "中债10Y"}
+
+    # 1. 东方财富数据中心公开 JSON（免费免Key）
+    try:
+        resp = requests.get(
+            "https://datacenter.eastmoney.com/api/data/get",
+            params={
+                "type": "RPTA_WEB_TREASURYYIELD",
+                "sty": "ALL",
+                "st": "SOLAR_DATE",
+                "sr": "-1",
+                "p": "1",
+                "ps": "10",
+                "token": "894050c76af8597a853f5b408b759f5d",
+            },
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=(2.5, 4.5),
+        )
+        if resp.status_code == 200:
+            rows = (resp.json().get("result") or {}).get("data") or []
+            for row in rows:
+                val = _to_float(row.get("EMM00166466"))
+                d_str = _parse_date_str(row.get("SOLAR_DATE"))
+                if val is not None and 0.2 < val < 10.0:
+                    d_final = d_str or dt.date.today().strftime("%Y-%m-%d")
+                    print(f"[中债10Y] 东财实时获取成功: {val:.2f}% (日期={d_final})")
+                    return {"yield": round(val, 2), "date": d_final, "source": "中债10Y"}
+    except Exception as exc:
+        print(f"[提示] 东财10Y国债接口请求失败: {exc}")
+
+    # 2. 备源：CNBC CN10Y 实时行情
+    try:
+        resp = requests.get(
+            "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol",
+            params={
+                "symbols": "CN10Y",
+                "requestMethod": "itv",
+                "noform": "1",
+                "partnerId": "2",
+                "fund": "1",
+                "exthrs": "1",
+                "output": "json",
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(2.5, 4.0),
+        )
+        if resp.status_code == 200:
+            quotes = (resp.json().get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+            if quotes:
+                val = _to_float(quotes[0].get("last"))
+                if val is not None and 0.2 < val < 10.0:
+                    d_final = dt.date.today().strftime("%Y-%m-%d")
+                    print(f"[中债10Y] CNBC实时获取成功: {val:.2f}% (日期={d_final})")
+                    return {"yield": round(val, 2), "date": d_final, "source": "CN10Y"}
+    except Exception as exc:
+        print(f"[提示] CNBC 10Y国债接口请求失败: {exc}")
+
+    print("[提示] 10年期国债收益率实时获取失败，红利卡片将不展示超国债利差（绝不使用写死利率）。")
+    return None
+
+
 def fetch_global_commodities_crypto(demo_mode: bool = False) -> list[dict[str, Any]]:
     """并发抓取黄金（COMEX 现货/期货）与主流加密货币（BTC / ETH），0 Wind 积分。"""
     if demo_mode:
@@ -1473,10 +1541,17 @@ def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
     )
 
 
-def _build_dividend_section_html(div_records: list[dict[str, Any]], rf_rate: float = 2.12) -> str:
-    """独立卡片式红利高股息专属板块：突出股息率、股息进度条、超国债利差与PB/ROE/PE参考。"""
+def _build_dividend_section_html(
+    div_records: list[dict[str, Any]],
+    cn10y_info: dict[str, Any] | None = None,
+) -> str:
+    """独立卡片式红利高股息专属板块：明确标注参考时间口径与实时中国10年期国债基准。"""
     if not div_records:
         return ""
+
+    rf_rate = cn10y_info.get("yield") if cn10y_info else None
+    rf_dt = str(cn10y_info.get("date", ""))[5:] if cn10y_info else ""
+    rf_note = f'10Y国债={rf_rate:.2f}%({rf_dt}实时)' if rf_rate is not None else "10Y国债=暂不可用"
 
     div_sorted = sorted(div_records, key=lambda x: -(x.get("div_yield") or 0.0))
     cards = []
@@ -1487,15 +1562,17 @@ def _build_dividend_section_html(div_records: list[dict[str, Any]], rf_rate: flo
 
         if dy is not None and dy > 0:
             dy_str = f"{dy:.2f}%"
-            spread = dy - rf_rate
-            spread_html = f'<span class="dsp">超国债 {spread:+.2f}%</span>'
-            # 将 2.0% ~ 7.0% 映射为 0% ~ 100% 直观股息进度条
+            if rf_rate is not None:
+                spread = dy - rf_rate
+                spread_html = f'<span class="dsp">超10Y国债 {spread:+.2f}%</span>'
+            else:
+                spread_html = ""
             bar_pct = max(4.0, min(100.0, (dy - 2.0) / 5.0 * 100.0))
         else:
             dy_str, spread_html, bar_pct = "—", "", 0.0
 
         pb_val = f'{r["current_pb"]:.2f}' if r.get("current_pb") is not None else "—"
-        pb_sub = f'({r["pb_percentile"]:.0f}%分位)' if r.get("pb_percentile") is not None else ""
+        pb_sub = f'近5年{r["pb_percentile"]:.0f}%' if r.get("pb_percentile") is not None else ""
         roe_val = f'{r["roe"]:.1f}%' if r.get("roe") is not None else "—"
         pe_val = f'{r["current_pe"]:.1f}'
 
@@ -1503,19 +1580,20 @@ def _build_dividend_section_html(div_records: list[dict[str, Any]], rf_rate: flo
             f'<div class="dc">'
             f'<div class="dh"><div><b>{r["name"]}</b><i>{r["display_code"]} · {r["source"]}{short_dt}</i></div>'
             f'<s class="bp t{t_idx}">{d_label} · {d_action}</s></div>'
-            f'<div class="dm"><span class="dv c{t_idx}">{dy_str}</span><span class="dl">股息率</span>{spread_html}</div>'
+            f'<div class="dm"><span class="dv c{t_idx}">{dy_str}</span><span class="dl">近12月股息率</span>{spread_html}</div>'
             f'<div class="dbt"><i class="b{t_idx}" style="width:{bar_pct:.1f}%"></i></div>'
             f'<div class="dsg">'
-            f'<div><i>PB</i><b>{pb_val}</b><small>{pb_sub}</small></div>'
-            f'<div><i>ROE</i><b>{roe_val}</b></div>'
-            f'<div><i>PE参考</i><b>{pe_val}</b></div>'
+            f'<div><i>PB(近5年)</i><b>{pb_val}</b><small>{pb_sub}</small></div>'
+            f'<div><i>ROE(TTM)</i><b>{roe_val}</b></div>'
+            f'<div><i>PE参考(TTM)</i><b>{pe_val}</b></div>'
             f'</div></div>'
         )
 
     return (
         f'<div class="cd">'
-        f'<div class="ct">💰 红利高股息专属板块<i>（按股息率评估，不掺入PE分位）</i></div>'
-        f'<div class="cs">股息刻度(2%-7%)：<b class="c3">&lt;3.5%谨慎</b> / <b class="c2">3.5-4.2%偏低</b> / <b class="c1">4.2-4.8%适中</b> / <b class="c0">&ge;4.8%高息优选</b></div>'
+        f'<div class="ct">💰 红利高股息专属板块<i>（不掺入PE分位）</i></div>'
+        f'<div class="cs">口径：股息率=近12月TTM · PB=近5年分位 · {rf_note}<br>'
+        f'刻度(2%-7%)：<b class="c3">&lt;3.5%谨慎</b> / <b class="c2">3.5-4.2%偏低</b> / <b class="c1">4.2-4.8%适中</b> / <b class="c0">&ge;4.8%高息优选</b></div>'
         f'<div class="dgrid">{"".join(cards)}</div>'
         f'</div>'
     )
@@ -1526,6 +1604,7 @@ def build_wechat_html(
     stale_records: list[dict[str, Any]],
     unavail_records: list[dict[str, Any]],
     market_pulse: dict[str, Any] | None = None,
+    cn10y_info: dict[str, Any] | None = None,
     compact_only: bool = False,
 ) -> str:
     """构建移动端高密度微信 HTML 估值晚报：全市场卡片化、红利独立卡片置于PE明细表上方，严格控字。"""
@@ -1586,7 +1665,7 @@ def build_wechat_html(
 
     footer_src = "数据来源：蛋卷 / 万得Wind / 公开行情（PE分位口径：近5年PE-TTM）" if used_wind else "数据来源：蛋卷 / 中证指数 / 公开行情"
     pulse_html = _build_market_pulse_html(market_pulse)
-    dividend_html = _build_dividend_section_html(div_records)
+    dividend_html = _build_dividend_section_html(div_records, cn10y_info=cn10y_info)
 
     style_css = (
         "<style>"
@@ -1656,7 +1735,7 @@ def build_wechat_html(
     if table_rows:
         pe_table_section = (
             f'<div class="cd" style="overflow-x:auto"><div class="ct">📋 PE多维估值交叉印证与定投明细表</div>'
-            f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年分位)</th><th>PB</th><th>股息/ROE</th><th>定投建议</th></tr></thead>'
+            f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年分位)</th><th>PB(近5年)</th><th>股息TTM/ROE</th><th>定投建议</th></tr></thead>'
             f'<tbody>{"".join(table_rows)}</tbody></table></div>'
         )
 
@@ -1788,6 +1867,7 @@ def main() -> None:
                     })
 
         market_pulse = fetch_market_pulse_wind(demo_mode=args.demo)
+        cn10y_info = fetch_cn10y_bond_yield(demo_mode=args.demo)
         if wind_enabled:
             need_wind = wind_queue + unavail_records + stale_records
             if need_wind:
@@ -1840,8 +1920,8 @@ def main() -> None:
             print("[错误] 未能获取到任何实时有效的指数估值数据，程序终止。")
             sys.exit(1)
 
-        html_content = build_wechat_html(ok_records, stale_records, unavail_records, market_pulse=market_pulse, compact_only=False)
-        fallback_html = build_wechat_html(ok_records, stale_records, unavail_records, market_pulse=market_pulse, compact_only=True)
+        html_content = build_wechat_html(ok_records, stale_records, unavail_records, market_pulse=market_pulse, cn10y_info=cn10y_info, compact_only=False)
+        fallback_html = build_wechat_html(ok_records, stale_records, unavail_records, market_pulse=market_pulse, cn10y_info=cn10y_info, compact_only=True)
         html_path.write_text(html_content, encoding="utf-8")
 
         report_date = max(r["latest_date"] for r in ok_records)
