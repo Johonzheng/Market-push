@@ -736,59 +736,98 @@ def _fetch_coingecko_crypto() -> list[dict[str, Any]]:
         return []
 
 
+def _fetch_cn10y_5y_series_wind() -> pd.Series | None:
+    """备源：当东财历史分页不可用时，通过 Wind 拉取近 5 年每月末中国10年期国债收益率。"""
+    if not _is_wind_enabled():
+        return None
+    today = dt.date.today()
+    start_5y = (today - dt.timedelta(days=365 * 5 + 20)).strftime("%Y-%m-%d")
+    q = f"查询中国10年期国债到期收益率从{start_5y}至{today.strftime('%Y-%m-%d')}每月末历史数据"
+    payload, err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q}, timeout_sec=45)
+    if err or payload is None:
+        return None
+    rows = _extract_table_rows(payload)
+    d_list: list[str] = []
+    v_list: list[float] = []
+    for r in rows:
+        d = _parse_date_str(_find_field(r, ("日期", "交易日", "trade_date", "date", "时间")))
+        v = _to_float(_find_field(r, ("国债", "收益率", "yield", "数值", "value"), exclude=("代码", "简称", "分位")))
+        if d and v is not None and 0.2 < v < 10.0:
+            d_list.append(d)
+            v_list.append(v)
+    if not v_list:
+        return None
+    df = pd.DataFrame({"date": pd.to_datetime(d_list), "val": v_list}).drop_duplicates(subset=["date"]).sort_values("date")
+    if len(df) >= MIN_5Y_SERIES_POINTS and int((df["date"].iloc[-1] - df["date"].iloc[0]).days) >= MIN_5Y_SPAN_DAYS:
+        print(f"[中债10Y] Wind 5年月频序列补齐成功: {len(df)}点")
+        return df.set_index("date")["val"]
+    return None
+
+
 def fetch_cn10y_bond_yield(demo_mode: bool = False) -> dict[str, Any] | None:
     """
-    实时拉取中国 10 年期国债收益率(%)及近 5 年日频历史序列，用于计算红利股债收益差及5年分位：
-    - 主源：东方财富数据中心 RPTA_WEB_TREASURYYIELD (字段 EMM00166466，单次拉取近5年约1500条日频记录)
-    - 备源：CNBC 实时国债行情 CN10Y（仅最新值）
+    实时拉取中国 10 年期国债收益率(%)及近 5 年历史序列，用于计算红利股债收益差及5年分位：
+    - 主源：东方财富数据中心 RPTA_WEB_TREASURYYIELD (ps=500 分页拉取近5年日频，防止单页超限)
+    - 备源：CNBC CN10Y 实时最新值 + Wind 近5年月频序列补齐
     """
     if demo_mode:
         today = dt.date.today()
         dates = pd.date_range(end=today, periods=60, freq="ME")
-        # 模拟近5年国债收益率从 3.1% 逐步下行至 1.56%
         vals = np.linspace(3.10, 1.56, len(dates))
         ser = pd.Series(vals, index=dates)
         return {"yield": 1.56, "date": today.strftime("%Y-%m-%d"), "source": "中债10Y", "series": ser}
 
-    # 1. 东方财富数据中心公开 JSON（免费免Key，单次拉取近5年日频序列）
-    try:
-        resp = requests.get(
-            "https://datacenter.eastmoney.com/api/data/get",
-            params={
-                "type": "RPTA_WEB_TREASURYYIELD",
-                "sty": "ALL",
-                "st": "SOLAR_DATE",
-                "sr": "-1",
-                "p": "1",
-                "ps": "1600",
-                "token": "894050c76af8597a853f5b408b759f5d",
-            },
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-            timeout=(3.0, 6.0),
-        )
-        if resp.status_code == 200:
+    # 1. 东方财富数据中心分页拉取（每页 500 条，最多 4 页覆盖近 5 年日频）
+    cutoff_target = dt.date.today() - dt.timedelta(days=365 * 5 + 30)
+    d_list: list[str] = []
+    v_list: list[float] = []
+    for page_no in range(1, 5):
+        try:
+            resp = requests.get(
+                "https://datacenter.eastmoney.com/api/data/get",
+                params={
+                    "type": "RPTA_WEB_TREASURYYIELD",
+                    "sty": "ALL",
+                    "st": "SOLAR_DATE",
+                    "sr": "-1",
+                    "p": str(page_no),
+                    "ps": "500",
+                    "token": "894050c76af8597a853f5b408b759f5d",
+                },
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                timeout=(3.0, 5.0),
+            )
+            if resp.status_code != 200:
+                break
             rows = (resp.json().get("result") or {}).get("data") or []
-            d_list: list[str] = []
-            v_list: list[float] = []
+            if not rows:
+                break
+            min_dt_page = None
             for row in rows:
                 val = _to_float(row.get("EMM00166466"))
                 d_str = _parse_date_str(row.get("SOLAR_DATE"))
                 if d_str and val is not None and 0.2 < val < 10.0:
                     d_list.append(d_str)
                     v_list.append(val)
-            if v_list:
-                df_b = pd.DataFrame({"date": pd.to_datetime(d_list), "val": v_list}).drop_duplicates(subset=["date"]).sort_values("date")
-                cutoff = df_b["date"].max() - pd.Timedelta(days=365 * 5 + 30)
-                df_5y = df_b[df_b["date"] >= cutoff]
-                ser = df_5y.set_index("date")["val"]
-                latest_val = float(ser.iloc[-1])
-                latest_dt = pd.Timestamp(ser.index[-1]).strftime("%Y-%m-%d")
-                print(f"[中债10Y] 东财实时获取成功: {latest_val:.2f}% (日期={latest_dt}, 5年历史{len(ser)}日)")
-                return {"yield": round(latest_val, 2), "date": latest_dt, "source": "中债10Y", "series": ser}
-    except Exception as exc:
-        print(f"[提示] 东财10Y国债接口请求失败: {exc}")
+                    min_dt_page = d_str
+            if min_dt_page and dt.date.fromisoformat(min_dt_page) <= cutoff_target:
+                break
+        except Exception as exc:
+            print(f"[提示] 东财10Y国债第{page_no}页请求失败: {exc}")
+            break
 
-    # 2. 备源：CNBC CN10Y 实时行情
+    if v_list:
+        df_b = pd.DataFrame({"date": pd.to_datetime(d_list), "val": v_list}).drop_duplicates(subset=["date"]).sort_values("date")
+        cutoff_ts = df_b["date"].max() - pd.Timedelta(days=365 * 5 + 30)
+        df_5y = df_b[df_b["date"] >= cutoff_ts]
+        ser = df_5y.set_index("date")["val"]
+        latest_val = float(ser.iloc[-1])
+        latest_dt = pd.Timestamp(ser.index[-1]).strftime("%Y-%m-%d")
+        print(f"[中债10Y] 东财实时获取成功: {latest_val:.2f}% (日期={latest_dt}, 5年历史{len(ser)}日)")
+        return {"yield": round(latest_val, 2), "date": latest_dt, "source": "中债10Y", "series": ser}
+
+    # 2. 备源：CNBC CN10Y 实时最新值 + Wind 5年序列补齐
+    cnbc_val = None
     try:
         resp = requests.get(
             "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol",
@@ -809,13 +848,18 @@ def fetch_cn10y_bond_yield(demo_mode: bool = False) -> dict[str, Any] | None:
             if quotes:
                 val = _to_float(quotes[0].get("last"))
                 if val is not None and 0.2 < val < 10.0:
-                    d_final = dt.date.today().strftime("%Y-%m-%d")
-                    print(f"[中债10Y] CNBC实时获取成功: {val:.2f}% (日期={d_final})")
-                    return {"yield": round(val, 2), "date": d_final, "source": "CN10Y"}
+                    cnbc_val = round(val, 2)
     except Exception as exc:
         print(f"[提示] CNBC 10Y国债接口请求失败: {exc}")
 
-    print("[提示] 10年期国债收益率实时获取失败，红利卡片将不展示超国债利差（绝不使用写死利率）。")
+    wind_ser = _fetch_cn10y_5y_series_wind()
+    if cnbc_val is not None or wind_ser is not None:
+        final_val = cnbc_val if cnbc_val is not None else round(float(wind_ser.iloc[-1]), 2)
+        final_dt = dt.date.today().strftime("%Y-%m-%d") if cnbc_val is not None else pd.Timestamp(wind_ser.index[-1]).strftime("%Y-%m-%d")
+        print(f"[中债10Y] 备源获取成功: {final_val:.2f}% (日期={final_dt}, 历史序列={'有' if wind_ser is not None else '无'})")
+        return {"yield": final_val, "date": final_dt, "source": "CN10Y", "series": wind_ser}
+
+    print("[提示] 10年期国债收益率实时获取失败，红利卡片将不展示超国债利差。")
     return None
 
 
@@ -1158,14 +1202,21 @@ def fetch_dividend_5y_series_wind(name: str, wind_code: str) -> pd.Series | None
             print(f"[Wind股息序列] {name}({wind_code}) 分段周频拼接成功: {len(merged)}点, 跨度{span}天")
             return merged
 
-    # 降级：近 5 年每月末股息率（约60点，永不截断）
-    q_m = f"查询{name}({wind_code})从{start_5y.strftime('%Y-%m-%d')}至{today.strftime('%Y-%m-%d')}每月末的股息率"
-    m_payload, m_err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_m}, timeout_sec=45)
-    if not m_err and m_payload is not None:
-        s_m = _extract_dy_series_from_wind(m_payload, min_points=MIN_5Y_SERIES_POINTS, min_span_days=MIN_5Y_SPAN_DAYS)
-        if s_m is not None:
-            print(f"[Wind股息序列] {name}({wind_code}) 月频拉取成功: {len(s_m)}点")
-            return s_m
+    # 降级：近 5 年每月末股息率（约60点，永不截断，支持两套问句重试）
+    month_qs = [
+        f"查询{name}({wind_code})从{start_5y.strftime('%Y-%m-%d')}至{today.strftime('%Y-%m-%d')}每月末的股息率",
+        f"查询{wind_code}近5年每月股息率历史数据",
+    ]
+    for q_m in month_qs:
+        m_payload, m_err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_m}, timeout_sec=45)
+        if not m_err and m_payload is not None:
+            s_m = _extract_dy_series_from_wind(m_payload, min_points=MIN_5Y_SERIES_POINTS, min_span_days=MIN_5Y_SPAN_DAYS)
+            if s_m is not None:
+                print(f"[Wind股息序列] {name}({wind_code}) 月频拉取成功: {len(s_m)}点")
+                return s_m
+            else:
+                prev = (m_payload if isinstance(m_payload, str) else json.dumps(m_payload, ensure_ascii=False))[:200]
+                print(f"[Wind股息序列-调试] {wind_code} 月频未达标 预览: {prev}")
     return None
 
 
@@ -1187,7 +1238,7 @@ def compute_spread_5y_percentile(
     df_dy = df_dy.sort_values("date")
     df_b = df_b.sort_values("date")
 
-    aligned = pd.merge_asof(df_dy, df_b, on="date", direction="backward", tolerance=pd.Timedelta(days=15)).dropna()
+    aligned = pd.merge_asof(df_dy, df_b, on="date", direction="backward", tolerance=pd.Timedelta(days=35)).dropna()
     if len(aligned) < MIN_5Y_SERIES_POINTS:
         return None, len(aligned)
     span_days = int((aligned["date"].iloc[-1] - aligned["date"].iloc[0]).days)
@@ -1279,6 +1330,10 @@ def enrich_dividend_percentiles_wind(
                     f"[红利股债收益差] {r['name']}({wc}): 收益差={cur_spread:+.2f}% "
                     f"(近5年{sp_pct:.1f}%分位, 对齐{sp_pts}点)"
                 )
+            else:
+                print(f"[红利股债收益差-调试] {r['name']}({wc}) 对齐失败: 对齐点数={sp_pts}, 国债点数={len(bond_series)}, 股息点数={len(dy_ser)}")
+        else:
+            print(f"[红利股债收益差-调试] {r['name']}({wc}) 跳过: rf_rate={rf_rate}, has_bond_series={bond_series is not None}")
 
 
 def fetch_wind_index_valuation(
