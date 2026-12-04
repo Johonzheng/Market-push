@@ -106,6 +106,22 @@ def get_dca_action(
         return "🚨分批止盈"
 
 
+def classify_dividend_yield(div_yield: float | None) -> tuple[int, str, str]:
+    """红利/高股息指数专属评级（按股息率主导，不掺入 PE 分位）。返回 (tier_idx, label, action)。"""
+    if div_yield is None or div_yield <= 0:
+        return 1, "待更新", "🔵按纪律持有"
+    if div_yield >= 5.5:
+        return 0, "高息低估", "🔥1.5x高息加仓"
+    elif div_yield >= 4.8:
+        return 0, "高息优选", "🟢1.2x红利定投"
+    elif div_yield >= 4.2:
+        return 1, "股息适中", "🔵1.0x标准定投"
+    elif div_yield >= 3.5:
+        return 2, "股息偏低", "🟠持有观望"
+    else:
+        return 3, "低息谨慎", "🔴暂停定投"
+
+
 # ============================================================================
 # 2. 海内外指数与 Wind 标准代码精准映射表
 # ============================================================================
@@ -657,8 +673,120 @@ def _find_field(row: dict[str, Any], keywords: tuple[str, ...], exclude: tuple[s
     return None
 
 
+def _fetch_yahoo_quote(symbol: str, label: str, prefix: str = "$") -> dict[str, Any] | None:
+    """轻量免密钥抓取 Yahoo Finance 最新价与涨跌幅（用于黄金、BTC/ETH 及海外兜底）。"""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+    try:
+        resp = requests.get(
+            url,
+            params={"range": "5d", "interval": "1d"},
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=(2.5, 4.0),
+        )
+        if resp.status_code != 200:
+            return None
+        res_list = resp.json().get("chart", {}).get("result") or []
+        if not res_list:
+            return None
+        meta = res_list[0].get("meta") or {}
+        price = _to_float(meta.get("regularMarketPrice"))
+        prev = _to_float(meta.get("chartPreviousClose") or meta.get("previousClose"))
+        # 若 chartPreviousClose 跨度超过1天，用日K倒数第二根收盘价算当日涨跌
+        closes = (res_list[0].get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+        valid_closes = [float(x) for x in closes if x is not None and not np.isnan(x)]
+        if len(valid_closes) >= 2:
+            if price is None:
+                price = valid_closes[-1]
+            prev = valid_closes[-2]
+        if price is None or price <= 0:
+            return None
+        pct = ((price - prev) / prev * 100.0) if (prev and prev > 0) else None
+        return {
+            "name": label,
+            "price": round(price, 2),
+            "pct": round(pct, 2) if pct is not None else None,
+            "prefix": prefix,
+        }
+    except Exception:
+        return None
+
+
+def _fetch_coingecko_crypto() -> list[dict[str, Any]]:
+    """CoinGecko 免费公共接口备用兜底（抓取 BTC / ETH 24h 价格与涨跌幅）。"""
+    url = "https://api.coingecko.com/api/v3/simple/price"
+    try:
+        resp = requests.get(
+            url,
+            params={"ids": "bitcoin,ethereum", "vs_currencies": "usd", "include_24hr_change": "true"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=(2.5, 4.0),
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        out = []
+        for cid, label in (("bitcoin", "BTC"), ("ethereum", "ETH")):
+            info = data.get(cid) or {}
+            px = _to_float(info.get("usd"))
+            chg = _to_float(info.get("usd_24h_change"))
+            if px is not None and px > 0:
+                out.append({"name": label, "price": round(px, 2), "pct": round(chg, 2) if chg is not None else None, "prefix": "$"})
+        return out
+    except Exception:
+        return []
+
+
+def fetch_global_commodities_crypto(demo_mode: bool = False) -> list[dict[str, Any]]:
+    """并发抓取黄金（COMEX 现货/期货）与主流加密货币（BTC / ETH），0 Wind 积分。"""
+    if demo_mode:
+        return [
+            {"name": "COMEX黄金", "price": 2658.4, "pct": 0.48, "prefix": "$"},
+            {"name": "BTC",       "price": 96850.0, "pct": 1.85, "prefix": "$"},
+            {"name": "ETH",       "price": 3420.5,  "pct": -0.62, "prefix": "$"},
+        ]
+
+    tasks = [
+        ("gold", "GC=F",    "COMEX黄金"),
+        ("btc",  "BTC-USD", "BTC"),
+        ("eth",  "ETH-USD", "ETH"),
+    ]
+    results: dict[str, dict[str, Any] | None] = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        fmap = {ex.submit(_fetch_yahoo_quote, sym, lbl, "$"): k for k, sym, lbl in tasks}
+        for fut in as_completed(fmap):
+            k = fmap[fut]
+            try:
+                results[k] = fut.result(timeout=6)
+            except Exception:
+                results[k] = None
+
+    # 黄金若 GC=F 未命中，尝试现货 XAUUSD=X
+    if not results.get("gold"):
+        results["gold"] = _fetch_yahoo_quote("XAUUSD=X", "现货黄金", "$")
+
+    # 加密货币若 Yahoo 任一未命中，走 CoinGecko 补齐
+    if not results.get("btc") or not results.get("eth"):
+        cg_list = _fetch_coingecko_crypto()
+        for item in cg_list:
+            if item["name"] == "BTC" and not results.get("btc"):
+                results["btc"] = item
+            elif item["name"] == "ETH" and not results.get("eth"):
+                results["eth"] = item
+
+    out = [results[k] for k in ("gold", "btc", "eth") if results.get(k)]
+    if out:
+        summary = " | ".join(f'{x["name"]} {x["prefix"]}{x["price"]:,.0f}({x["pct"]:+.2f}%)' if x["pct"] is not None else f'{x["name"]} {x["prefix"]}{x["price"]:,.0f}' for x in out)
+        print(f"[大宗/加密] {summary}")
+    return out
+
+
 def fetch_market_pulse_wind(demo_mode: bool = False) -> dict[str, Any] | None:
-    """通过 Wind `index_data.get_index_price_indicators` 单次批量拉取全市场盘面与资金情绪。"""
+    """
+    通过 Wind 单次批量接口拉取 A股 + 港股 + 美股 核心情绪与涨跌，
+    并叠加免费接口获取 黄金(COMEX) + 加密货币(BTC/ETH)。
+    """
+    global_assets = fetch_global_commodities_crypto(demo_mode=demo_mode)
+
     if demo_mode:
         return {
             "trade_date": dt.date.today().strftime("%Y-%m-%d"),
@@ -667,89 +795,111 @@ def fetch_market_pulse_wind(demo_mode: bool = False) -> dict[str, Any] | None:
             "down_count": 1862,
             "flat_count": 170,
             "main_net_yi": 146.5,
-            "benchmarks": [
-                {"name": "中证全指", "pct": 0.85},
-                {"name": "沪深300",  "pct": 0.62},
-                {"name": "创业板指", "pct": 1.34},
-                {"name": "恒生指数", "pct": 0.41},
-                {"name": "恒生科技", "pct": 1.12},
+            "a_benchmarks": [
+                {"name": "中证全指", "price": 4685.2, "pct": 0.85},
+                {"name": "沪深300",  "price": 3952.6, "pct": 0.62},
+                {"name": "创业板指", "price": 2248.9, "pct": 1.34},
             ],
+            "hk_benchmarks": [
+                {"name": "恒生指数", "price": 19865.0, "pct": 0.41},
+                {"name": "恒生科技", "price": 4458.2,  "pct": 1.12},
+            ],
+            "us_benchmarks": [
+                {"name": "标普500", "price": 6048.5,  "pct": 0.35},
+                {"name": "纳指100", "price": 21240.0, "pct": 0.78},
+                {"name": "道琼斯",  "price": 44780.0, "pct": -0.18},
+            ],
+            "global_assets": global_assets,
         }
 
-    if not _is_wind_enabled():
+    trade_date = dt.date.today().strftime("%Y-%m-%d")
+    turnover_yi = None
+    main_net_yi = None
+    up_cnt = None
+    down_cnt = None
+    flat_cnt = 0
+    a_benches: list[dict[str, Any]] = []
+    hk_benches: list[dict[str, Any]] = []
+    us_benches: list[dict[str, Any]] = []
+
+    if _is_wind_enabled():
+        bench_meta = [
+            ("000985.CSI", "中证全指", "a"),
+            ("000300.SH",  "沪深300",  "a"),
+            ("399006.SZ",  "创业板指", "a"),
+            ("HSI.HI",     "恒生指数", "hk"),
+            ("HSTECH.HI",  "恒生科技", "hk"),
+            ("SPX.GI",     "标普500",  "us"),
+            ("NDX.GI",     "纳指100",  "us"),
+            ("DJI.GI",     "道琼斯",   "us"),
+        ]
+        windcodes = ",".join(code for code, _, _ in bench_meta)
+        indexes = "最新交易日,最新成交价,涨跌幅,成交额,当日主力净流入额,上涨家数,下跌家数,平盘家数"
+        payload, err = call_wind_mcp(
+            "index_data",
+            "get_index_price_indicators",
+            {"windcode": windcodes, "indexes": indexes},
+            timeout_sec=35,
+        )
+        if not err and payload is not None:
+            unit_hint = ""
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                unit_hint = str(payload["data"].get("unit", ""))
+            rows = _extract_table_rows(payload)
+            row_by_code: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                code_val = str(_find_field(r, ("windcode", "代码", "证券代码", "指数代码", "code", "_key")) or "").upper()
+                for wc, nm, _ in bench_meta:
+                    if wc in code_val or wc.split(".")[0] in code_val or nm in str(r):
+                        row_by_code[wc] = r
+                        break
+
+            all_a = row_by_code.get("000985.CSI")
+            if all_a:
+                trade_date = _parse_date_str(_find_field(all_a, ("最新交易日", "交易日期", "date"))) or trade_date
+                turnover_yi = _normalize_amount_to_yi(_find_field(all_a, ("成交额", "amount")), unit_hint)
+                main_net_yi = _normalize_amount_to_yi(_find_field(all_a, ("当日主力净流入额", "主力净流入")), unit_hint)
+                up_cnt = _to_float(_find_field(all_a, ("上涨家数",)))
+                down_cnt = _to_float(_find_field(all_a, ("下跌家数",)))
+                flat_f = _to_float(_find_field(all_a, ("平盘家数",)))
+                flat_cnt = int(flat_f) if flat_f is not None else 0
+
+            for wc, nm, grp in bench_meta:
+                r = row_by_code.get(wc)
+                if not r:
+                    continue
+                pct = _to_float(_find_field(r, ("涨跌幅", "pct_chg", "change_pct")))
+                px = _to_float(_find_field(r, ("最新成交价", "收盘价", "最新价", "close", "price")))
+                if pct is None and px is None:
+                    continue
+                entry = {"name": nm, "price": round(px, 1) if px is not None else None, "pct": round(pct, 2) if pct is not None else None}
+                if grp == "a":
+                    a_benches.append(entry)
+                elif grp == "hk":
+                    hk_benches.append(entry)
+                else:
+                    us_benches.append(entry)
+
+            print(
+                f"[Wind盘面] 日期={trade_date} | A股成交额={turnover_yi or 0:.0f}亿 | "
+                f"涨{int(up_cnt or 0)}/跌{int(down_cnt or 0)} | 主力净流={main_net_yi or 0:+.1f}亿 | "
+                f"港股{len(hk_benches)}只/美股{len(us_benches)}只"
+            )
+
+    if turnover_yi is None and not a_benches and not hk_benches and not us_benches and not global_assets:
         return None
 
-    bench_meta = [
-        ("000985.CSI", "中证全指"),
-        ("000300.SH",  "沪深300"),
-        ("399006.SZ",  "创业板指"),
-        ("HSI.HI",     "恒生指数"),
-        ("HSTECH.HI",  "恒生科技"),
-    ]
-    windcodes = ",".join(code for code, _ in bench_meta)
-    indexes = "最新交易日,最新成交价,涨跌幅,成交额,当日主力净流入额,上涨家数,下跌家数,平盘家数"
-    payload, err = call_wind_mcp(
-        "index_data",
-        "get_index_price_indicators",
-        {"windcode": windcodes, "indexes": indexes},
-        timeout_sec=30,
-    )
-    if err or payload is None:
-        return None
-
-    unit_hint = ""
-    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-        unit_hint = str(payload["data"].get("unit", ""))
-
-    rows = _extract_table_rows(payload)
-    if not rows:
-        print(f"[Wind盘面] 未能解析返回表格，预览: {str(payload)[:200]}")
-        return None
-
-    row_by_code: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        code_val = str(_find_field(r, ("windcode", "代码", "证券代码", "指数代码", "code", "_key")) or "").upper()
-        for wc, nm in bench_meta:
-            if wc in code_val or wc.split(".")[0] in code_val or nm in str(r):
-                row_by_code[wc] = r
-                break
-
-    all_a = row_by_code.get("000985.CSI")
-    if not all_a:
-        print(f"[Wind盘面] 未匹配到 000985.CSI，可用行键: {list(row_by_code.keys())}")
-        return None
-
-    trade_date = _parse_date_str(_find_field(all_a, ("最新交易日", "交易日期", "date"))) or dt.date.today().strftime("%Y-%m-%d")
-    turnover_yi = _normalize_amount_to_yi(_find_field(all_a, ("成交额", "amount")), unit_hint)
-    main_net_yi = _normalize_amount_to_yi(_find_field(all_a, ("当日主力净流入额", "主力净流入")), unit_hint)
-    up_cnt = _to_float(_find_field(all_a, ("上涨家数",)))
-    down_cnt = _to_float(_find_field(all_a, ("下跌家数",)))
-    flat_cnt = _to_float(_find_field(all_a, ("平盘家数",)))
-
-    benchmarks = []
-    for wc, nm in bench_meta:
-        r = row_by_code.get(wc)
-        if not r:
-            continue
-        pct = _to_float(_find_field(r, ("涨跌幅", "pct_chg", "change_pct")))
-        if pct is not None:
-            benchmarks.append({"name": nm, "pct": round(pct, 2)})
-
-    if turnover_yi is None and up_cnt is None and not benchmarks:
-        return None
-
-    print(
-        f"[Wind盘面] 日期={trade_date} | 全市场成交额={turnover_yi or 0:.0f}亿 | "
-        f"涨{int(up_cnt or 0)}/跌{int(down_cnt or 0)} | 主力净流={main_net_yi or 0:+.1f}亿"
-    )
     return {
         "trade_date": trade_date,
         "turnover_yi": turnover_yi,
         "up_count": int(up_cnt) if up_cnt is not None else None,
         "down_count": int(down_cnt) if down_cnt is not None else None,
-        "flat_count": int(flat_cnt) if flat_cnt is not None else 0,
+        "flat_count": flat_cnt,
         "main_net_yi": main_net_yi,
-        "benchmarks": benchmarks,
+        "a_benchmarks": a_benches,
+        "hk_benchmarks": hk_benches,
+        "us_benchmarks": us_benches,
+        "global_assets": global_assets,
     }
 
 
@@ -970,6 +1120,7 @@ def fetch_wind_index_valuation(
         "tier_label": tier["label"],
         "latest_date": latest_date,
         "source": "Wind",
+        "style": idx_style,
     }, None
 
 
@@ -1031,6 +1182,7 @@ def _build_demo_record(item: dict[str, str]) -> dict[str, Any]:
         "tier_label": tier["label"],
         "latest_date": ldate,
         "source": src,
+        "style": "dividend" if is_div else "broad",
     }
 
 
@@ -1182,6 +1334,7 @@ def compute_index_valuation(
         "tier_label": tier["label"],
         "latest_date": latest_date,
         "source": source_name,
+        "style": idx_style,
     }
 
 
@@ -1204,6 +1357,21 @@ def _fmt_turnover(yi_val: float | None) -> tuple[str, str]:
     return val_str, tag
 
 
+def _render_quote_pills(items: list[dict[str, Any]], show_price: bool = False) -> str:
+    pills = []
+    for x in items:
+        p = x.get("pct")
+        px = x.get("price")
+        pref = x.get("prefix", "")
+        cls = "up" if (p is not None and p >= 0) else ("dn" if p is not None else "")
+        px_str = ""
+        if show_price and px is not None:
+            px_str = f" {pref}{px:,.0f}" if px >= 1000 else f" {pref}{px:.1f}"
+        pct_str = f' <b class="{cls}">{p:+.2f}%</b>' if p is not None else ""
+        pills.append(f'<span class="ib">{x["name"]}{px_str}{pct_str}</span>')
+    return "".join(pills)
+
+
 def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
     if not pulse:
         return ""
@@ -1214,50 +1382,97 @@ def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
     flat = pulse.get("flat_count") or 0
     main_net = pulse.get("main_net_yi")
 
-    if up is not None and down is not None and (up + down + flat) > 0:
-        total = up + down + flat
-        up_pct = up / total * 100.0
-        down_pct = down / total * 100.0
-        flat_pct = max(0.0, 100.0 - up_pct - down_pct)
-        breadth_val = f"{up_pct:.0f}%"
-        breadth_sub = f"涨{up}/跌{down}"
-        breadth_cls = "up" if up_pct >= 50.0 else "dn"
-        breadth_bar = (
-            f'<div class="ad">'
-            f'<i style="width:{up_pct:.1f}%;background:#EF4444"></i>'
-            f'<i style="width:{flat_pct:.1f}%;background:#CBD5E1"></i>'
-            f'<i style="width:{down_pct:.1f}%;background:#10B981"></i>'
-            f'</div>'
+    a_kpi_html = ""
+    if pulse.get("turnover_yi") is not None or up is not None or main_net is not None:
+        if up is not None and down is not None and (up + down + flat) > 0:
+            total = up + down + flat
+            up_pct = up / total * 100.0
+            down_pct = down / total * 100.0
+            flat_pct = max(0.0, 100.0 - up_pct - down_pct)
+            breadth_val = f"{up_pct:.0f}%"
+            breadth_sub = f"涨{up}/跌{down}"
+            breadth_cls = "up" if up_pct >= 50.0 else "dn"
+            breadth_bar = (
+                f'<div class="ad">'
+                f'<i style="width:{up_pct:.1f}%;background:#EF4444"></i>'
+                f'<i style="width:{flat_pct:.1f}%;background:#CBD5E1"></i>'
+                f'<i style="width:{down_pct:.1f}%;background:#10B981"></i>'
+                f'</div>'
+            )
+        else:
+            breadth_val, breadth_sub, breadth_cls, breadth_bar = "—", "暂无家数", "", ""
+
+        if main_net is not None:
+            net_val = f"{main_net:+.0f}亿"
+            net_cls = "up" if main_net >= 0 else "dn"
+            net_sub = "净流入" if main_net >= 0 else "净流出"
+        else:
+            net_val, net_cls, net_sub = "—", "", "主力资金"
+
+        a_kpi_html = (
+            f'<div class="mg">'
+            f'<div class="mc"><div class="ml">A股成交额</div><div class="mv">{t_val}</div><div class="ms">{t_tag}</div></div>'
+            f'<div class="mc"><div class="ml">赚钱效应</div><div class="mv {breadth_cls}">{breadth_val}</div><div class="ms">{breadth_sub}</div></div>'
+            f'<div class="mc"><div class="ml">主力资金</div><div class="mv {net_cls}">{net_val}</div><div class="ms">{net_sub}</div></div>'
+            f'</div>{breadth_bar}'
         )
-    else:
-        breadth_val, breadth_sub, breadth_cls, breadth_bar = "—", "暂无家数", "", ""
 
-    if main_net is not None:
-        net_val = f"{main_net:+.0f}亿"
-        net_cls = "up" if main_net >= 0 else "dn"
-        net_sub = "净流入" if main_net >= 0 else "净流出"
-    else:
-        net_val, net_cls, net_sub = "—", "", "主力资金"
-
-    bench_pills = []
-    for b in pulse.get("benchmarks", [])[:5]:
-        p = float(b["pct"])
-        cls = "up" if p >= 0 else "dn"
-        bench_pills.append(f'<span class="ib">{b["name"]} <b class="{cls}">{p:+.2f}%</b></span>')
-    bench_html = f'<div class="ix">{"".join(bench_pills)}</div>' if bench_pills else ""
+    rows_html = []
+    if pulse.get("a_benchmarks"):
+        rows_html.append(f'<div class="mr"><span class="mt">A股</span><div class="ix">{_render_quote_pills(pulse["a_benchmarks"])}</div></div>')
+    if pulse.get("hk_benchmarks"):
+        rows_html.append(f'<div class="mr"><span class="mt">港股</span><div class="ix">{_render_quote_pills(pulse["hk_benchmarks"], show_price=True)}</div></div>')
+    if pulse.get("us_benchmarks"):
+        rows_html.append(f'<div class="mr"><span class="mt">美股</span><div class="ix">{_render_quote_pills(pulse["us_benchmarks"], show_price=True)}</div></div>')
+    if pulse.get("global_assets"):
+        rows_html.append(f'<div class="mr"><span class="mt">金/币</span><div class="ix">{_render_quote_pills(pulse["global_assets"], show_price=True)}</div></div>')
 
     short_dt = str(pulse.get("trade_date", ""))[5:]
     return (
         f'<div class="cd">'
-        f'<div class="ct">🔥 全市场情绪与资金面<i> · {short_dt} Wind</i></div>'
-        f'<div class="mg">'
-        f'<div class="mc"><div class="ml">A股成交额</div><div class="mv">{t_val}</div><div class="ms">{t_tag}</div></div>'
-        f'<div class="mc"><div class="ml">赚钱效应</div><div class="mv {breadth_cls}">{breadth_val}</div><div class="ms">{breadth_sub}</div></div>'
-        f'<div class="mc"><div class="ml">主力资金</div><div class="mv {net_cls}">{net_val}</div><div class="ms">{net_sub}</div></div>'
+        f'<div class="ct">🔥 全球市场情绪与资金面<i> · {short_dt}</i></div>'
+        f'{a_kpi_html}'
+        f'{"".join(rows_html)}'
         f'</div>'
-        f'{breadth_bar}'
-        f'{bench_html}'
-        f'</div>'
+    )
+
+
+def _build_dividend_section_html(div_records: list[dict[str, Any]]) -> str:
+    """独立渲染红利/高股息指数板块（按股息率主导评级，绝不掺入 PE 分位池）。"""
+    if not div_records:
+        return ""
+
+    div_sorted = sorted(div_records, key=lambda x: -(x.get("div_yield") or 0.0))
+    rows = []
+    for r in div_sorted:
+        dy = r.get("div_yield")
+        t_idx, d_label, d_action = classify_dividend_yield(dy)
+        short_dt = str(r["latest_date"])[5:]
+        dy_str = f'<b>{dy:.2f}%</b>' if dy is not None else "<i>—</i>"
+
+        if r.get("current_pb") is not None:
+            pb_sub = f'{r["pb_percentile"]:.0f}%分位' if r.get("pb_percentile") is not None else "LF"
+            pb_html = f'<b>{r["current_pb"]:.2f}</b><br><i>{pb_sub}</i>'
+        else:
+            pb_html = "<i>—</i>"
+
+        roe_str = f'ROE {r["roe"]:.1f}%' if r.get("roe") is not None else "ROE —"
+        pe_ref = f'<b>{r["current_pe"]:.1f}</b><br><i>{roe_str}</i>'
+
+        rows.append(
+            f'<tr><td><b>{r["name"]}</b><br><i>{r["display_code"]} · {r["source"]}{short_dt}</i></td>'
+            f'<td class="c{t_idx}">{dy_str}</td>'
+            f'<td>{pb_html}</td>'
+            f'<td>{pe_ref}</td>'
+            f'<td><s class="tg t{t_idx}">{d_label}</s><br><b class="da">{d_action}</b></td></tr>'
+        )
+
+    return (
+        f'<div class="cd" style="overflow-x:auto">'
+        f'<div class="ct">💰 红利高股息专属板块<i>（按股息率评估，不掺入PE分位）</i></div>'
+        f'<div class="cs">参考：<b class="c0">&ge;4.8%高息优选</b> / <b class="c1">4.2-4.8%适中</b> / <b class="c2">3.5-4.2%偏低</b> / <b class="c3">&lt;3.5%谨慎</b></div>'
+        f'<table class="vt"><thead><tr><th>红利指数(日期)</th><th>股息率</th><th>PB(分位)</th><th>PE参考/ROE</th><th>股息策略</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
     )
 
 
@@ -1266,32 +1481,19 @@ def build_wechat_html(
     stale_records: list[dict[str, Any]],
     unavail_records: list[dict[str, Any]],
     market_pulse: dict[str, Any] | None = None,
-    cn_bond_10y: float = 2.12,
     compact_only: bool = False,
 ) -> str:
-    """构建移动端高密度微信 HTML 估值晚报，严格控制在 PushPlus 20,000 字上限内。"""
-    df_sorted = pd.DataFrame(ok_records).sort_values("pe_percentile", ascending=True).reset_index(drop=True)
-    report_date = df_sorted["latest_date"].max() if not df_sorted.empty else dt.date.today().strftime("%Y-%m-%d")
+    """构建移动端高密度微信 HTML 估值晚报：PE池与红利股息池严格分离，严格控制在 PushPlus 20,000 字上限内。"""
+    pe_records = [r for r in ok_records if r.get("style") != "dividend"]
+    div_records = [r for r in ok_records if r.get("style") == "dividend"]
 
-    cnt_low = int((df_sorted["pe_percentile"] < 30).sum())
-    cnt_mid_low = int(((df_sorted["pe_percentile"] >= 30) & (df_sorted["pe_percentile"] < 50)).sum())
-    cnt_mid_high = int(((df_sorted["pe_percentile"] >= 50) & (df_sorted["pe_percentile"] <= 70)).sum())
-    cnt_high = int((df_sorted["pe_percentile"] > 70).sum())
+    df_sorted = pd.DataFrame(pe_records).sort_values("pe_percentile", ascending=True).reset_index(drop=True) if pe_records else pd.DataFrame()
+    report_date = max(r["latest_date"] for r in ok_records) if ok_records else dt.date.today().strftime("%Y-%m-%d")
 
-    hs300_row = df_sorted[df_sorted["code"] == "000300"]
-    erp_box = ""
-    if not hs300_row.empty:
-        hs300_pe = float(hs300_row["current_pe"].iloc[0])
-        erp_val = (100.0 / hs300_pe) - cn_bond_10y
-        if erp_val >= 5.5:
-            erp_desc = "极高性价比(股显著优于债)"
-        elif erp_val >= 4.2:
-            erp_desc = "偏高性价比(偏股配置)"
-        elif erp_val >= 3.0:
-            erp_desc = "股债均衡"
-        else:
-            erp_desc = "溢价偏低(注意防御)"
-        erp_box = f'<div class="mb">⚖️ <b>沪深300股债利差(ERP)</b>：<b>{erp_val:.2f}%</b> · {erp_desc}</div>'
+    cnt_low = int((df_sorted["pe_percentile"] < 30).sum()) if not df_sorted.empty else 0
+    cnt_mid_low = int(((df_sorted["pe_percentile"] >= 30) & (df_sorted["pe_percentile"] < 50)).sum()) if not df_sorted.empty else 0
+    cnt_mid_high = int(((df_sorted["pe_percentile"] >= 50) & (df_sorted["pe_percentile"] <= 70)).sum()) if not df_sorted.empty else 0
+    cnt_high = int((df_sorted["pe_percentile"] > 70).sum()) if not df_sorted.empty else 0
 
     bar_rows = []
     table_rows = []
@@ -1337,28 +1539,30 @@ def build_wechat_html(
         notice_blocks.append(f'<div class="nu"><b>ℹ️ 暂未收录({len(unavail_records)}只)</b>：{unavail_items}</div>')
     notice_html = f'<div class="cd">{"".join(notice_blocks)}</div>' if notice_blocks else ""
 
-    footer_src = "数据来源：蛋卷 / 万得Wind金融数据服务（百分位口径：近5年PE-TTM）" if used_wind else "数据来源：蛋卷 / 中证指数（百分位口径：近5年PE-TTM）"
+    footer_src = "数据来源：蛋卷 / 万得Wind / 公开行情（PE分位口径：近5年PE-TTM）" if used_wind else "数据来源：蛋卷 / 中证指数 / 公开行情"
     pulse_html = _build_market_pulse_html(market_pulse)
+    dividend_html = _build_dividend_section_html(div_records)
 
     style_css = (
         "<style>"
         ".vw{font-family:-apple-system,'PingFang SC',sans-serif;background:#F1F5F9;padding:8px;color:#0F172A;line-height:1.38}"
         ".hd{background:linear-gradient(135deg,#0F172A,#1E3A8A);color:#FFF;padding:11px;border-radius:10px;margin-bottom:8px}"
         ".ht{font-size:15px;font-weight:700}.hs{font-size:10.5px;color:#CBD5E1;margin-top:2px}"
-        ".mb{background:rgba(255,255,255,.1);border-radius:7px;padding:6px 8px;margin-top:7px;font-size:11px;color:#F8FAFC}"
-        ".kg{display:flex;gap:4px;margin-top:7px;text-align:center}.kc{flex:1;border-radius:7px;padding:4px 2px}"
+        ".kg{display:flex;gap:4px;margin-top:8px;text-align:center}.kc{flex:1;border-radius:7px;padding:4px 2px}"
         ".kv{font-size:14px;font-weight:700}.kl{font-size:9px}"
         ".cd{background:#FFF;border-radius:9px;padding:9px;margin-bottom:8px;border:1px solid #E2E8F0}"
-        ".ct{font-size:12.5px;font-weight:700;color:#0F172A;margin-bottom:4px}.ct i{font-style:normal;font-weight:400;font-size:10px;color:#64748B}"
+        ".ct{font-size:12.5px;font-weight:700;color:#0F172A;margin-bottom:4px}.ct i{font-style:normal;font-weight:400;font-size:9.5px;color:#64748B}"
         ".cs{font-size:10px;color:#64748B;margin-bottom:6px}"
         ".mg{display:flex;gap:6px;margin-bottom:6px;text-align:center}"
         ".mc{flex:1;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:7px;padding:6px 4px}"
         ".ml{font-size:9.5px;color:#64748B}.mv{font-size:14px;font-weight:700;color:#0F172A;margin:1px 0}.ms{font-size:9px;color:#64748B}"
         ".up{color:#DC2626}.dn{color:#059669}"
-        ".ad{display:flex;height:6px;border-radius:4px;overflow:hidden;margin-bottom:6px}"
+        ".ad{display:flex;height:6px;border-radius:4px;overflow:hidden;margin-bottom:7px}"
         ".ad i{display:block;height:100%}"
-        ".ix{display:flex;flex-wrap:wrap;gap:4px}"
-        ".ib{background:#F1F5F9;border-radius:5px;padding:2px 6px;font-size:9.5px;color:#334155}"
+        ".mr{display:flex;align-items:flex-start;gap:5px;margin-bottom:4px}.mr:last-child{margin-bottom:0}"
+        ".mt{flex:0 0 34px;font-size:9px;font-weight:700;color:#475569;background:#E2E8F0;border-radius:4px;text-align:center;padding:2px 0;margin-top:1px}"
+        ".ix{display:flex;flex-wrap:wrap;gap:4px;flex:1}"
+        ".ib{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:5px;padding:2px 5px;font-size:9.5px;color:#334155}"
         ".bi{margin-bottom:7px}.bh{display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:2px}"
         ".bh b i{font-style:normal;font-weight:400;color:#64748B;font-size:9px;margin-left:2px}"
         "s.bp,s.tg{text-decoration:none;font-weight:700;padding:1px 5px;border-radius:6px;font-size:9.5px;display:inline-block}"
@@ -1379,18 +1583,27 @@ def build_wechat_html(
     )
 
     bar_section = ""
-    if not compact_only:
+    if not compact_only and bar_rows:
         bar_section = (
-            f'<div class="cd"><div class="ct">🎯 近5年PE-TTM分位与定投信号</div>'
+            f'<div class="cd"><div class="ct">🎯 近5年PE-TTM分位与定投信号<i>（宽基/海外共{len(pe_records)}只）</i></div>'
             f'<div class="cs">近5年分位：<b class="c0">&lt;30%低估</b> / <b class="c1">30-50%偏低</b> / <b class="c2">50-70%偏高</b> / <b class="c3">&gt;70%高估</b></div>'
             f'{"".join(bar_rows)}</div>'
         )
 
+    pe_table_section = ""
+    if table_rows:
+        pe_table_section = (
+            f'<div class="cd" style="overflow-x:auto"><div class="ct">📋 PE多维估值交叉印证与定投明细表</div>'
+            f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年分位)</th><th>PB</th><th>股息/ROE</th><th>定投建议</th></tr></thead>'
+            f'<tbody>{"".join(table_rows)}</tbody></table></div>'
+        )
+
+    sub_summary = f"PE估值池 {len(pe_records)} 只" + (f" · 红利股息池 {len(div_records)} 只" if div_records else "")
+
     html = (
         f'{style_css}<div class="vw">'
         f'<div class="hd"><div class="ht">📈 每日市场与指数估值晚报</div>'
-        f'<div class="hs">数据日期：{report_date} · 实时有效 {len(df_sorted)} 只 · 口径：近5年PE-TTM</div>'
-        f'{erp_box}'
+        f'<div class="hs">数据日期：{report_date} · {sub_summary}</div>'
         f'<div class="kg">'
         f'<div class="kc" style="background:rgba(16,185,129,.2);border:1px solid #10B981"><div class="kv" style="color:#34D399">{cnt_low}</div><div class="kl" style="color:#D1FAE5">近5年&lt;30%</div></div>'
         f'<div class="kc" style="background:rgba(59,130,246,.2);border:1px solid #3B82F6"><div class="kv" style="color:#60A5FA">{cnt_mid_low}</div><div class="kl" style="color:#DBEAFE">近5年30-50%</div></div>'
@@ -1399,9 +1612,8 @@ def build_wechat_html(
         f'</div></div>'
         f'{pulse_html}'
         f'{bar_section}'
-        f'<div class="cd" style="overflow-x:auto"><div class="ct">📋 多维估值交叉印证与定投明细表</div>'
-        f'<table class="vt"><thead><tr><th>指数(来源/日期)</th><th>PE-TTM(近5年分位)</th><th>PB</th><th>股息/ROE</th><th>定投建议</th></tr></thead>'
-        f'<tbody>{"".join(table_rows)}</tbody></table></div>'
+        f'{pe_table_section}'
+        f'{dividend_html}'
         f'{notice_html}'
         f'<div class="ft">{footer_src}</div>'
         f'</div>'
@@ -1571,7 +1783,7 @@ def main() -> None:
         html_path.write_text(html_content, encoding="utf-8")
 
         report_date = max(r["latest_date"] for r in ok_records)
-        low_cnt = sum(1 for r in ok_records if r["pe_percentile"] < 30)
+        low_cnt = sum(1 for r in ok_records if r.get("style") != "dividend" and r["pe_percentile"] < 30)
         turn_tag = ""
         if market_pulse and market_pulse.get("turnover_yi"):
             t_str, _ = _fmt_turnover(market_pulse["turnover_yi"])
