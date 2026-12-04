@@ -1575,6 +1575,10 @@ def _build_dividend_section_html(
         pb_sub = f'近5年{r["pb_percentile"]:.0f}%' if r.get("pb_percentile") is not None else ""
         roe_val = f'{r["roe"]:.1f}%' if r.get("roe") is not None else "—"
         pe_val = f'{r["current_pe"]:.1f}'
+        pe_sub = f'近5年{r["pe_percentile"]:.0f}%' if r.get("pe_percentile") is not None else ""
+        # 股息支付率 = 股息率(TTM) × PE(TTM) = 近12月分红总额 / 近12月归母净利润
+        payout_val = f'{dy * r["current_pe"]:.1f}%' if (dy is not None and dy > 0 and r.get("current_pe")) else "—"
+        payout_sub = "分红/净利" if payout_val != "—" else ""
 
         cards.append(
             f'<div class="dc">'
@@ -1585,7 +1589,8 @@ def _build_dividend_section_html(
             f'<div class="dsg">'
             f'<div><i>PB(近5年)</i><b>{pb_val}</b><small>{pb_sub}</small></div>'
             f'<div><i>ROE(TTM)</i><b>{roe_val}</b></div>'
-            f'<div><i>PE参考(TTM)</i><b>{pe_val}</b></div>'
+            f'<div><i>PE(近5年)</i><b>{pe_val}</b><small>{pe_sub}</small></div>'
+            f'<div><i>股息支付率</i><b>{payout_val}</b><small>{payout_sub}</small></div>'
             f'</div></div>'
         )
 
@@ -1702,7 +1707,7 @@ def build_wechat_html(
         ".dsp{font-size:9px;font-weight:700;color:#065F46;background:#D1FAE5;padding:1px 5px;border-radius:5px;margin-left:auto}"
         ".dbt{height:7px;background:linear-gradient(90deg,#FEE2E2 0,#FEE2E2 29.7%,#94A3B8 30%,#FEF3C7 30.3%,#FEF3C7 43.7%,#94A3B8 44%,#DBEAFE 44.3%,#DBEAFE 55.7%,#94A3B8 56%,#D1FAE5 56.3%,#D1FAE5 100%);border-radius:4px;overflow:hidden;border:1px solid #E2E8F0;margin-bottom:7px}"
         ".dbt i{display:block;height:100%;border-radius:4px}"
-        ".dsg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:5px 4px;text-align:center}"
+        ".dsg{display:grid;grid-template-columns:repeat(4,1fr);gap:3px;background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:5px 3px;text-align:center}"
         ".dsg i{font-style:normal;font-size:8.8px;color:#64748B;display:block}.dsg b{font-size:11px;color:#0F172A}.dsg small{font-size:8.5px;color:#64748B;display:block}"
         ".bi{margin-bottom:7px}.bh{display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:2px}"
         ".bh b i{font-style:normal;font-weight:400;color:#64748B;font-size:9px;margin-left:2px}"
