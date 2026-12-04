@@ -970,13 +970,15 @@ def _extract_pe_series_from_wind(payload: Any) -> tuple[pd.Series | None, int, i
     return df.set_index("date")["val"], len(df), span_days, sample
 
 
-def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float | None, float | None, str | None]:
+def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float | None, float | None, str | None, str]:
     """
-    从 Wind 显式表格列中读取 (5年PE分位, PE-TTM, 股息率, 日期)。
-    严格要求分位字段列名必须包含“分位”，绝不做盲目文本正则。
+    从 Wind 显式表格列中读取 (近5年PE-TTM分位, PE-TTM, 股息率, 日期, 命中的分位列名)。
+    严格要求分位字段列名必须显式包含“5年/五年”且不含“10年/3年/全历史”，优先匹配带 TTM/滚动 的列，绝不被历史/10年列覆盖。
     """
     rows = _extract_table_rows(payload)
     pe_pct: float | None = None
+    pe_pct_is_ttm = False
+    pe_pct_col = ""
     pe_val: float | None = None
     dy_val: float | None = None
     dt_val: str | None = None
@@ -985,10 +987,20 @@ def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float 
         for k, v in r.items():
             ks = str(k)
             kl = ks.lower()
-            if "分位" in ks and ("5" in ks or "五" in ks or "历史" in ks):
+            is_5y_pct = (
+                "分位" in ks
+                and ("5年" in ks or "五年" in ks or "5y" in kl)
+                and not any(ex in ks for ex in ("10年", "十年", "3年", "三年", "1年", "一年", "PB", "pb", "市净率", "股息"))
+            )
+            if is_5y_pct:
                 num = _to_float(v)
                 if num is not None and num > 0.1:
-                    pe_pct = round(num * 100.0, 1) if num <= 1.0 else (round(num, 1) if num <= 100.0 else None)
+                    val_pct = round(num * 100.0, 1) if num <= 1.0 else (round(num, 1) if num <= 100.0 else None)
+                    is_ttm_col = ("ttm" in kl or "滚动" in ks)
+                    if val_pct is not None and (pe_pct is None or (is_ttm_col and not pe_pct_is_ttm)):
+                        pe_pct = val_pct
+                        pe_pct_is_ttm = is_ttm_col
+                        pe_pct_col = ks
             elif pe_val is None and any(w in kl for w in ("pe_ttm", "pe-ttm", "市盈率", "pe")) and not any(ex in kl for ex in ("分位", "预测", "pb", "股息", "代码", "简称")):
                 num = _to_float(v)
                 if num is not None and 0.5 < num < 500:
@@ -999,7 +1011,7 @@ def _extract_explicit_percentile_col(payload: Any) -> tuple[float | None, float 
                     dy_val = round(num * 100.0, 2) if num < 0.25 else round(num, 2)
             elif dt_val is None and ("日期" in ks or "交易日" in ks or kl == "date"):
                 dt_val = _parse_date_str(v)
-    return pe_pct, pe_val, dy_val, dt_val
+    return pe_pct, pe_val, dy_val, dt_val, pe_pct_col
 
 
 def fetch_wind_index_valuation(
@@ -1033,13 +1045,13 @@ def fetch_wind_index_valuation(
     pe_pct: float | None = None
     mode_tag = "Wind5年"
 
-    # Step A：优先直取 Wind 官方“最新PE在过去5年分位数” + 股息率
-    q_pct = f"查询{wind_name}({wind_code})最新滚动市盈率PE-TTM、最新PE在过去5年分位数和股息率"
+    # Step A：优先直取 Wind 官方“最新PE-TTM在过去5年分位数” + 股息率
+    q_pct = f"查询{wind_name}({wind_code})最新滚动市盈率PE-TTM、最新PE-TTM在过去5年分位数和股息率"
     pct_payload, pct_err = call_wind_mcp("index_data", "get_index_fundamentals", {"question": q_pct}, timeout_sec=40)
     if pct_err:
         return None, pct_err
 
-    p_pct, p_pe, p_dy, p_dt = _extract_explicit_percentile_col(pct_payload)
+    p_pct, p_pe, p_dy, p_dt, p_col = _extract_explicit_percentile_col(pct_payload)
     if current_pe is None and p_pe is not None:
         current_pe = p_pe
     if not latest_date and p_dt:
@@ -1048,6 +1060,7 @@ def fetch_wind_index_valuation(
         div_yield = p_dy
     if p_pct is not None and p_pct > 0.1:
         pe_pct = p_pct
+        mode_tag = f"Wind5年:{p_col[:12]}"
 
     # Step B：若官方 5 年分位列为空或异常为 0（如日经225 / 东证），拉取近 5 年“每月末”PE-TTM（约60行，绝不触发100行截断；失败自动换简明问句重试1次）
     if pe_pct is None or pe_pct <= 0.1:
@@ -1357,19 +1370,34 @@ def _fmt_turnover(yi_val: float | None) -> tuple[str, str]:
     return val_str, tag
 
 
-def _render_quote_pills(items: list[dict[str, Any]], show_price: bool = False) -> str:
-    pills = []
+def _render_market_cards(items: list[dict[str, Any]], show_price: bool = True) -> str:
+    """将单个市场的标的渲染为等宽卡片网格（自动平分整行，兼顾手机与桌面宽屏）。"""
+    cols = min(len(items), 3) if items else 1
+    cards = []
     for x in items:
         p = x.get("pct")
         px = x.get("price")
         pref = x.get("prefix", "")
-        cls = "up" if (p is not None and p >= 0) else ("dn" if p is not None else "")
-        px_str = ""
+        if p is not None and p > 0:
+            cls, bg_cls = "up", "cu"
+        elif p is not None and p < 0:
+            cls, bg_cls = "dn", "cd2"
+        else:
+            cls, bg_cls = "", "cn"
+
         if show_price and px is not None:
-            px_str = f" {pref}{px:,.0f}" if px >= 1000 else f" {pref}{px:.1f}"
-        pct_str = f' <b class="{cls}">{p:+.2f}%</b>' if p is not None else ""
-        pills.append(f'<span class="ib">{x["name"]}{px_str}{pct_str}</span>')
-    return "".join(pills)
+            px_str = f"{pref}{px:,.0f}" if px >= 1000 else f"{pref}{px:.2f}"
+        else:
+            px_str = "—"
+        pct_str = f"{p:+.2f}%" if p is not None else "—"
+        cards.append(
+            f'<div class="qc {bg_cls}">'
+            f'<div class="qn">{x["name"]}</div>'
+            f'<div class="qp">{px_str}</div>'
+            f'<div class="qg {cls}">{pct_str}</div>'
+            f'</div>'
+        )
+    return f'<div class="qg{cols}">{"".join(cards)}</div>'
 
 
 def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
@@ -1386,9 +1414,9 @@ def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
     if pulse.get("turnover_yi") is not None or up is not None or main_net is not None:
         if up is not None and down is not None and (up + down + flat) > 0:
             total = up + down + flat
-            up_pct = up / total * 100.0
-            down_pct = down / total * 100.0
-            flat_pct = max(0.0, 100.0 - up_pct - down_pct)
+            up_pct = round(up / total * 100.0, 1)
+            down_pct = round(down / total * 100.0, 1)
+            flat_pct = max(0.0, round(100.0 - up_pct - down_pct, 1))
             breadth_val = f"{up_pct:.0f}%"
             breadth_sub = f"涨{up}/跌{down}"
             breadth_cls = "up" if up_pct >= 50.0 else "dn"
@@ -1417,62 +1445,79 @@ def _build_market_pulse_html(pulse: dict[str, Any] | None) -> str:
             f'</div>{breadth_bar}'
         )
 
-    rows_html = []
+    market_blocks = []
     if pulse.get("a_benchmarks"):
-        rows_html.append(f'<div class="mr"><span class="mt">A股</span><div class="ix">{_render_quote_pills(pulse["a_benchmarks"])}</div></div>')
+        market_blocks.append(
+            f'<div class="msw"><div class="msh">🇨🇳 A股核心指数</div>{_render_market_cards(pulse["a_benchmarks"], show_price=True)}</div>'
+        )
     if pulse.get("hk_benchmarks"):
-        rows_html.append(f'<div class="mr"><span class="mt">港股</span><div class="ix">{_render_quote_pills(pulse["hk_benchmarks"], show_price=True)}</div></div>')
+        market_blocks.append(
+            f'<div class="msw"><div class="msh">🇭🇰 港股市场</div>{_render_market_cards(pulse["hk_benchmarks"], show_price=True)}</div>'
+        )
     if pulse.get("us_benchmarks"):
-        rows_html.append(f'<div class="mr"><span class="mt">美股</span><div class="ix">{_render_quote_pills(pulse["us_benchmarks"], show_price=True)}</div></div>')
+        market_blocks.append(
+            f'<div class="msw"><div class="msh">🇺🇸 美股市场</div>{_render_market_cards(pulse["us_benchmarks"], show_price=True)}</div>'
+        )
     if pulse.get("global_assets"):
-        rows_html.append(f'<div class="mr"><span class="mt">金/币</span><div class="ix">{_render_quote_pills(pulse["global_assets"], show_price=True)}</div></div>')
+        market_blocks.append(
+            f'<div class="msw"><div class="msh">🪙 黄金与加密货币</div>{_render_market_cards(pulse["global_assets"], show_price=True)}</div>'
+        )
 
     short_dt = str(pulse.get("trade_date", ""))[5:]
     return (
         f'<div class="cd">'
         f'<div class="ct">🔥 全球市场情绪与资金面<i> · {short_dt}</i></div>'
         f'{a_kpi_html}'
-        f'{"".join(rows_html)}'
+        f'<div class="mgrid">{"".join(market_blocks)}</div>'
         f'</div>'
     )
 
 
-def _build_dividend_section_html(div_records: list[dict[str, Any]]) -> str:
-    """独立渲染红利/高股息指数板块（按股息率主导评级，绝不掺入 PE 分位池）。"""
+def _build_dividend_section_html(div_records: list[dict[str, Any]], rf_rate: float = 2.12) -> str:
+    """独立卡片式红利高股息专属板块：突出股息率、股息进度条、超国债利差与PB/ROE/PE参考。"""
     if not div_records:
         return ""
 
     div_sorted = sorted(div_records, key=lambda x: -(x.get("div_yield") or 0.0))
-    rows = []
+    cards = []
     for r in div_sorted:
         dy = r.get("div_yield")
         t_idx, d_label, d_action = classify_dividend_yield(dy)
         short_dt = str(r["latest_date"])[5:]
-        dy_str = f'<b>{dy:.2f}%</b>' if dy is not None else "<i>—</i>"
 
-        if r.get("current_pb") is not None:
-            pb_sub = f'{r["pb_percentile"]:.0f}%分位' if r.get("pb_percentile") is not None else "LF"
-            pb_html = f'<b>{r["current_pb"]:.2f}</b><br><i>{pb_sub}</i>'
+        if dy is not None and dy > 0:
+            dy_str = f"{dy:.2f}%"
+            spread = dy - rf_rate
+            spread_html = f'<span class="dsp">超国债 {spread:+.2f}%</span>'
+            # 将 2.0% ~ 7.0% 映射为 0% ~ 100% 直观股息进度条
+            bar_pct = max(4.0, min(100.0, (dy - 2.0) / 5.0 * 100.0))
         else:
-            pb_html = "<i>—</i>"
+            dy_str, spread_html, bar_pct = "—", "", 0.0
 
-        roe_str = f'ROE {r["roe"]:.1f}%' if r.get("roe") is not None else "ROE —"
-        pe_ref = f'<b>{r["current_pe"]:.1f}</b><br><i>{roe_str}</i>'
+        pb_val = f'{r["current_pb"]:.2f}' if r.get("current_pb") is not None else "—"
+        pb_sub = f'({r["pb_percentile"]:.0f}%分位)' if r.get("pb_percentile") is not None else ""
+        roe_val = f'{r["roe"]:.1f}%' if r.get("roe") is not None else "—"
+        pe_val = f'{r["current_pe"]:.1f}'
 
-        rows.append(
-            f'<tr><td><b>{r["name"]}</b><br><i>{r["display_code"]} · {r["source"]}{short_dt}</i></td>'
-            f'<td class="c{t_idx}">{dy_str}</td>'
-            f'<td>{pb_html}</td>'
-            f'<td>{pe_ref}</td>'
-            f'<td><s class="tg t{t_idx}">{d_label}</s><br><b class="da">{d_action}</b></td></tr>'
+        cards.append(
+            f'<div class="dc">'
+            f'<div class="dh"><div><b>{r["name"]}</b><i>{r["display_code"]} · {r["source"]}{short_dt}</i></div>'
+            f'<s class="bp t{t_idx}">{d_label} · {d_action}</s></div>'
+            f'<div class="dm"><span class="dv c{t_idx}">{dy_str}</span><span class="dl">股息率</span>{spread_html}</div>'
+            f'<div class="dbt"><i class="b{t_idx}" style="width:{bar_pct:.1f}%"></i></div>'
+            f'<div class="dsg">'
+            f'<div><i>PB</i><b>{pb_val}</b><small>{pb_sub}</small></div>'
+            f'<div><i>ROE</i><b>{roe_val}</b></div>'
+            f'<div><i>PE参考</i><b>{pe_val}</b></div>'
+            f'</div></div>'
         )
 
     return (
-        f'<div class="cd" style="overflow-x:auto">'
+        f'<div class="cd">'
         f'<div class="ct">💰 红利高股息专属板块<i>（按股息率评估，不掺入PE分位）</i></div>'
-        f'<div class="cs">参考：<b class="c0">&ge;4.8%高息优选</b> / <b class="c1">4.2-4.8%适中</b> / <b class="c2">3.5-4.2%偏低</b> / <b class="c3">&lt;3.5%谨慎</b></div>'
-        f'<table class="vt"><thead><tr><th>红利指数(日期)</th><th>股息率</th><th>PB(分位)</th><th>PE参考/ROE</th><th>股息策略</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div>'
+        f'<div class="cs">股息刻度(2%-7%)：<b class="c3">&lt;3.5%谨慎</b> / <b class="c2">3.5-4.2%偏低</b> / <b class="c1">4.2-4.8%适中</b> / <b class="c0">&ge;4.8%高息优选</b></div>'
+        f'<div class="dgrid">{"".join(cards)}</div>'
+        f'</div>'
     )
 
 
@@ -1483,7 +1528,7 @@ def build_wechat_html(
     market_pulse: dict[str, Any] | None = None,
     compact_only: bool = False,
 ) -> str:
-    """构建移动端高密度微信 HTML 估值晚报：PE池与红利股息池严格分离，严格控制在 PushPlus 20,000 字上限内。"""
+    """构建移动端高密度微信 HTML 估值晚报：全市场卡片化、红利独立卡片置于PE明细表上方，严格控字。"""
     pe_records = [r for r in ok_records if r.get("style") != "dividend"]
     div_records = [r for r in ok_records if r.get("style") == "dividend"]
 
@@ -1551,18 +1596,35 @@ def build_wechat_html(
         ".kg{display:flex;gap:4px;margin-top:8px;text-align:center}.kc{flex:1;border-radius:7px;padding:4px 2px}"
         ".kv{font-size:14px;font-weight:700}.kl{font-size:9px}"
         ".cd{background:#FFF;border-radius:9px;padding:9px;margin-bottom:8px;border:1px solid #E2E8F0}"
-        ".ct{font-size:12.5px;font-weight:700;color:#0F172A;margin-bottom:4px}.ct i{font-style:normal;font-weight:400;font-size:9.5px;color:#64748B}"
-        ".cs{font-size:10px;color:#64748B;margin-bottom:6px}"
+        ".ct{font-size:12.5px;font-weight:700;color:#0F172A;margin-bottom:5px}.ct i{font-style:normal;font-weight:400;font-size:9.5px;color:#64748B}"
+        ".cs{font-size:10px;color:#64748B;margin-bottom:7px}"
         ".mg{display:flex;gap:6px;margin-bottom:6px;text-align:center}"
         ".mc{flex:1;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:7px;padding:6px 4px}"
         ".ml{font-size:9.5px;color:#64748B}.mv{font-size:14px;font-weight:700;color:#0F172A;margin:1px 0}.ms{font-size:9px;color:#64748B}"
         ".up{color:#DC2626}.dn{color:#059669}"
-        ".ad{display:flex;height:6px;border-radius:4px;overflow:hidden;margin-bottom:7px}"
+        ".ad{display:flex;width:100%;height:6px;border-radius:4px;overflow:hidden;margin-bottom:8px;background:#E2E8F0}"
         ".ad i{display:block;height:100%}"
-        ".mr{display:flex;align-items:flex-start;gap:5px;margin-bottom:4px}.mr:last-child{margin-bottom:0}"
-        ".mt{flex:0 0 34px;font-size:9px;font-weight:700;color:#475569;background:#E2E8F0;border-radius:4px;text-align:center;padding:2px 0;margin-top:1px}"
-        ".ix{display:flex;flex-wrap:wrap;gap:4px;flex:1}"
-        ".ib{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:5px;padding:2px 5px;font-size:9.5px;color:#334155}"
+        ".mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:7px}"
+        ".msw{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:7px}"
+        ".msh{font-size:10.5px;font-weight:700;color:#334155;margin-bottom:5px}"
+        ".qg1{display:grid;grid-template-columns:1fr;gap:5px}"
+        ".qg2{display:grid;grid-template-columns:repeat(2,1fr);gap:5px}"
+        ".qg3{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}"
+        ".qc{background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:5px 4px;text-align:center}"
+        ".cu{border-top:2px solid #EF4444}.cd2{border-top:2px solid #10B981}.cn{border-top:2px solid #94A3B8}"
+        ".qn{font-size:9.5px;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        ".qp{font-size:12px;font-weight:700;color:#0F172A;margin:2px 0 1px}.qg{font-size:10px;font-weight:700}"
+        ".dgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px}"
+        ".dc{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:8px 9px}"
+        ".dh{display:flex;justify-content:space-between;align-items:flex-start;gap:4px;margin-bottom:5px}"
+        ".dh b{font-size:12px;color:#0F172A;display:block}.dh i{font-style:normal;font-size:9px;color:#64748B}"
+        ".dm{display:flex;align-items:baseline;gap:6px;margin-bottom:5px}"
+        ".dv{font-size:20px;font-weight:800;line-height:1.1}.dl{font-size:9.5px;color:#64748B}"
+        ".dsp{font-size:9px;font-weight:700;color:#065F46;background:#D1FAE5;padding:1px 5px;border-radius:5px;margin-left:auto}"
+        ".dbt{height:7px;background:linear-gradient(90deg,#FEE2E2 0,#FEE2E2 29.7%,#94A3B8 30%,#FEF3C7 30.3%,#FEF3C7 43.7%,#94A3B8 44%,#DBEAFE 44.3%,#DBEAFE 55.7%,#94A3B8 56%,#D1FAE5 56.3%,#D1FAE5 100%);border-radius:4px;overflow:hidden;border:1px solid #E2E8F0;margin-bottom:7px}"
+        ".dbt i{display:block;height:100%;border-radius:4px}"
+        ".dsg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;background:#FFF;border:1px solid #E2E8F0;border-radius:6px;padding:5px 4px;text-align:center}"
+        ".dsg i{font-style:normal;font-size:8.8px;color:#64748B;display:block}.dsg b{font-size:11px;color:#0F172A}.dsg small{font-size:8.5px;color:#64748B;display:block}"
         ".bi{margin-bottom:7px}.bh{display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:2px}"
         ".bh b i{font-style:normal;font-weight:400;color:#64748B;font-size:9px;margin-left:2px}"
         "s.bp,s.tg{text-decoration:none;font-weight:700;padding:1px 5px;border-radius:6px;font-size:9.5px;display:inline-block}"
@@ -1612,8 +1674,8 @@ def build_wechat_html(
         f'</div></div>'
         f'{pulse_html}'
         f'{bar_section}'
-        f'{pe_table_section}'
         f'{dividend_html}'
+        f'{pe_table_section}'
         f'{notice_html}'
         f'<div class="ft">{footer_src}</div>'
         f'</div>'
